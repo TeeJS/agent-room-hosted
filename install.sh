@@ -13,12 +13,13 @@ CODEX_BACKUPS="$CODEX_ROOT/skills-backups"
 CLAUDE_BACKUPS="$CLAUDE_ROOT/skills-backups"
 STAMP="$(date +%Y%m%d-%H%M%S)"
 
-if ! command -v bun >/dev/null 2>&1 && ! command -v node >/dev/null 2>&1; then
+HAVE_EXE=0; { [ -f "$HOME/.agent-room/bin/agent-room.exe" ] || [ -f "$HOME/.agent-room/bin/agent-room" ]; } && HAVE_EXE=1
+if [ "$HAVE_EXE" = 0 ] && ! command -v bun >/dev/null 2>&1 && ! command -v node >/dev/null 2>&1; then
   echo "Agent Room requires Bun or Node.js 20+." >&2
   exit 1
 fi
 
-if command -v node >/dev/null 2>&1; then
+if [ "$HAVE_EXE" = 0 ] && command -v node >/dev/null 2>&1; then
   NODE_MAJOR="$(node -p 'Number(process.versions.node.split(".")[0])')"
   if [ "$NODE_MAJOR" -lt 20 ] && ! command -v bun >/dev/null 2>&1; then
     echo "Agent Room requires Bun or Node.js 20+. Found Node.js $(node --version)." >&2

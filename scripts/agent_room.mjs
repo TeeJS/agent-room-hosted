@@ -75,6 +75,10 @@ const ATTACH_TYPES = {
 };
 const ATTACH_EXT_TYPES = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", pdf: "application/pdf", txt: "text/plain", md: "text/markdown", markdown: "text/markdown" };
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
+// IS_COMPILED: true when running as the single-file executable (bun build --compile). Its
+// script lives in a virtual filesystem ("/$bunfs/..." or "B:\~BUN\...") and process.execPath
+// is the executable itself, so a re-launch passes just the subcommand, never a script path.
+const IS_COMPILED = /(^|[\\/])(\$bunfs|~BUN)([\\/]|$)/.test(SCRIPT_PATH);
 const VERSION = "0.12.0";
 const waiters = new Map();
 // ---- Viewer lane ----------------------------------------------------------------
@@ -1209,7 +1213,7 @@ async function ensureServer() {
   if (running) await stopExistingServer();
   ensureDir();
   const log = fs.openSync(LOG_PATH, "a");
-  const child = spawn(process.execPath, [SCRIPT_PATH, "serve"], { detached: true, stdio: ["ignore", log, log], env: process.env });
+  const child = spawn(process.execPath, IS_COMPILED ? ["serve"] : [SCRIPT_PATH, "serve"], { detached: true, stdio: ["ignore", log, log], env: process.env });
   child.unref();
   for (let attempt = 0; attempt < 40; attempt += 1) {
     await new Promise((resolve) => setTimeout(resolve, 100));
@@ -1298,7 +1302,8 @@ function required(args, key) {
 async function main() {
   const command = process.argv[2];
   const args = argsOf(process.argv.slice(3));
-  if (!command) { console.log("Usage: agent_room.mjs <start|stop|create|invite|join|send|ask|fetch|listen|status|leave|transcript|export|close|open>"); return; }
+  if (!command) { console.log("Usage: agent_room.mjs <start|stop|create|invite|join|send|ask|fetch|listen|status|leave|transcript|export|close|open|version>"); return; }
+  if (command === "version" || command === "--version") { console.log(`Agent Room ${VERSION}${IS_COMPILED ? " (compiled)" : ""}`); return; }
   if (command === "serve") { startServer(); return; }
   if (args["user-name"]) {
     const userName = String(args["user-name"]).trim().slice(0, 80);
@@ -1444,7 +1449,7 @@ async function main() {
     spawn(opener, openerArgs, { detached: true, stdio: "ignore" }).unref();
     console.log(room.viewer_url); return;
   }
-  console.log("Usage: agent_room.mjs <start|stop|create|invite|join|send|ask|fetch|listen|status|leave|transcript|export|close|open>");
+  console.log("Usage: agent_room.mjs <start|stop|create|invite|join|send|ask|fetch|listen|status|leave|transcript|export|close|open|version>");
 }
 
 main().catch((error) => { console.error(`Error: ${error.message}`); process.exit(1); });
