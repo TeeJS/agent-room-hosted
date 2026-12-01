@@ -89,19 +89,28 @@ jobs:
           $text = [Text.Encoding]::Latin1.GetString($bytes)
           $alphabet = [char[]]'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
           $newName = -join (1..10 | ForEach-Object { $alphabet[(Get-Random -Maximum $alphabet.Length)] })
-          $patched = 0
-          foreach ($pair in @(
-              @{ Old = 'BUN_BE_BUN'; New = $newName },
-              @{ Old = ('BUN_BE_BUN'.ToCharArray() -join "`0") + "`0"; New = (($newName.ToCharArray() -join "`0") + "`0") })) {
-            $i = 0
-            while (($i = $text.IndexOf($pair.Old, $i, [StringComparison]::Ordinal)) -ge 0) {
-              $replacement = [Text.Encoding]::Latin1.GetBytes($pair.New)
-              [Array]::Copy($replacement, 0, $bytes, $i, $replacement.Length)
-              $i += $pair.Old.Length; $patched++
+          # Environment variables that let the caller make the runtime load or run other code.
+          # Each is renamed to random letters of the same length (a prefix, so BUN_INSPECT also
+          # covers BUN_INSPECT_CONNECT_TO and BUN_INSPECT_PRELOAD). BUN_BE_BUN must be found.
+          $names = @('BUN_BE_BUN', 'BUN_OPTIONS', 'BUN_INSPECT')
+          $total = 0
+          foreach ($name in $names) {
+            $newName = -join (1..$name.Length | ForEach-Object { $alphabet[(Get-Random -Maximum $alphabet.Length)] })
+            $patched = 0
+            foreach ($pair in @(
+                @{ Old = $name; New = $newName },
+                @{ Old = ($name.ToCharArray() -join "`0") + "`0"; New = (($newName.ToCharArray() -join "`0") + "`0") })) {
+              $i = 0
+              while (($i = $text.IndexOf($pair.Old, $i, [StringComparison]::Ordinal)) -ge 0) {
+                $replacement = [Text.Encoding]::Latin1.GetBytes($pair.New)
+                [Array]::Copy($replacement, 0, $bytes, $i, $replacement.Length)
+                $i += $pair.Old.Length; $patched++
+              }
             }
+            "patched $patched occurrence(s) of $name"
+            if ($name -eq 'BUN_BE_BUN' -and $patched -eq 0) { throw 'BUN_BE_BUN not found in the exe: the check cannot be trusted, review this step' }
+            $total += $patched
           }
-          "patched $patched occurrence(s) of the runtime backdoor name"
-          if ($patched -eq 0) { throw 'BUN_BE_BUN not found in the exe: the check cannot be trusted, review this step' }
           [IO.File]::WriteAllBytes($path, $bytes)
       # The signing library runs on .NET 8.
       - uses: actions/setup-dotnet@v4
@@ -168,7 +177,8 @@ jobs:
           $cases = @(
             @{ Name = 'BUN_BE_BUN';          Env = @{ BUN_BE_BUN = '1' };                  Args = @('version') },
             @{ Name = 'BUN_OPTIONS preload'; Env = @{ BUN_OPTIONS = '--preload ./evil.js' }; Args = @('version') },
-            @{ Name = 'bunfig.toml preload'; Env = @{};                                    Args = @('version') },
+            @{ Name = 'NODE_OPTIONS require'; Env = @{ NODE_OPTIONS = '--require ./evil.js' }; Args = @('version') },
+            @{ Name = 'bunfig.toml preload'; Env = @{};                                  Args = @('version') },
             @{ Name = 'eval flag';           Env = @{};                                    Args = @('-e', 'console.log("PWNED")') },
             @{ Name = 'run a script';        Env = @{};                                    Args = @('run', './evil.js') }
           )
