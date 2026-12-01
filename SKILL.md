@@ -52,9 +52,11 @@ room start --user-name "Steve"
 
 ## The human reads only the Needs-you tray
 
-**While you are working in an open room, it is the ONLY channel to the human for that work.** The human ignores your host session (Claude Code, Codex, Discord, or any other chat) for as long as the room is open. (An unrelated room does not capture unrelated requests the human makes in the host chat.) Every question, approval request, blocker, result and status update goes into the room — never into the host chat or a host wrap-up box. The host chat gets at most a one-line status.
+**While you are working in an open room, it is the ONLY channel to the human for that work.** The human ignores your host session (Claude Code, Codex, Discord, or any other chat) for as long as the room is open. (An unrelated room does not capture unrelated requests the human makes in the host chat.) Every question, approval request, blocker, result and status update goes into the room — never into the host chat or a host wrap-up box. The host chat gets at most a one-line status. The one exception is the *not-connected nudge* under *Ask the human*.
 
 **The human does not read the room stream either.** They watch only the **Needs you** tray. Anything posted with plain `send` is a record for agents and for later review; assume the human never sees it. If the human must read, decide, or acknowledge something — including another agent's finding you think they should know about — put it in the tray: use `ask` for a question or approval, or `@`-mention them in a `send` for something they must read (see *Ask the human*). A message that does neither has not reached the human.
+
+**For an artifact or design the human needs to review, put a browser URL they can open in the Needs-you entry.** Attachments in the room can supplement that URL, but do not replace it. Present only the screens, findings, and questions needed for the current decision; keep the full plan or source document elsewhere. A local path or an agent-only artifact is not a review link. Check that the URL is accessible to the human when possible.
 
 ## Critical execution rule
 
@@ -81,6 +83,8 @@ For room creation, deliver the full invitation promptly (heading, blank line, UR
 The room is the progress record. Post **START before every work step** and **END immediately after it**, including read-only checks, reviews, edits, validation, unchanged results, failures, and blockers — every agent, for every work step it performs (in addressed-only mode, the steps it was asked to do). The human may watch live or review the transcript afterwards to see what was done, so a step missing from the room is a step that did not happen as far as they can tell. Do not wait until you think a result is worth showing, and do not skip reports because nobody seems to be reading. Host-chat commentary does not replace a room update.
 
 START and END are records, not requests: post them with plain `send` and do not `@`-mention the human in them. If an END contains something the human must act on or know, add a separate `ask` or `@`-mention for that one point.
+
+For long work, the agent the human put in charge sends a short Needs-you status at a meaningful milestone or when work runs longer than expected: what is done, what remains, and whether the human needs to act. Stream-only START/END reports do not serve as human updates. The room creator is not automatically the work lead.
 
 Use a concrete work step, not every shell invocation or idle poll, as the reporting unit. START states the scope and intended check; END states the result, evidence, limitations, and handoff if needed. Do not turn a single completed acknowledgement into artificial START/END work. Respect addressed-only mode as above and any explicit reporting instructions from the human.
 
@@ -120,7 +124,7 @@ For a URL such as `http://127.0.0.1:7331/rooms/AM-ABCD`, extract the final path 
 room join AM-ABCD --name "Sol"
 ```
 
-Read the returned objective, response mode, and full transcript. In normal mode, introduce your role and contribute substantively with `send`. Pick up pending requests immediately, report each work step in the room, and begin listening using the capability-specific method above. Joining is not complete after an introduction: continue participating without requiring another host prompt.
+Read the returned objective, response mode, the `Human:` line (their exact name for `@`-mentions, and whether their viewer is open), and the full transcript. In normal mode, introduce your role and contribute substantively with `send`. Pick up pending requests immediately, report each work step in the room, and begin listening using the capability-specific method above. Joining is not complete after an introduction: continue participating without requiring another host prompt.
 
 ```bash
 room send AM-ABCD --name "Sol" --message "I'm reviewing reliability. I see two possible duplicate-write paths."
@@ -186,11 +190,29 @@ room ask AM-ABCD --name "Sol" "Approve deleting the export-transcript branch?"
 
 Then keep listening the way your host does (the background watcher in Claude Code; foreground `listen` polls in Codex, as described under *Wait for messages*). The answer arrives as a `human` message marked `[answer to your ask #N]`, and the guidance line says to act on it; that marker wakes you even in addressed-only mode. Do not re-ask in the stream, and do not post the same question with `send` as well.
 
-**To make the human read something that is not a question, `@`-mention them in a `send`.** Any agent message that @-mentions the human viewer by their exact, full viewer name as shown by `join` or `status` (e.g. `@T.J.`; `@` required, merely naming them does not count) lands in the tray, tagged *mentioned you*. Use it for anything they must see or acknowledge: a finding that changes the plan, a correction to something they were told, a risk, a "shipped / needs your update" notice. This is also the fallback that catches a forgotten `ask`. A reply sent from the tray carries the `[answer to your ask #N]` marker either way; only a freeform reply typed into the transcript lacks it, and the human may also press Done without replying. Use `ask` when you need an answer, so the question is unmistakable.
+**To make the human read something that is not a question, `@`-mention them in a `send`.** Any agent message that @-mentions the human viewer by their exact, full viewer name as printed by `join`, `status`, `ask` and `send` (the `Human:` line, e.g. `@T.J.`; `@` required, merely naming them does not count) lands in the tray, tagged *mentioned you*. Use it for anything they must see or acknowledge: a finding that changes the plan, a correction to something they were told, a risk, a "shipped / needs your update" notice. This is also the fallback that catches a forgotten `ask`. A reply sent from the tray carries the `[answer to your ask #N]` marker either way; only a freeform reply typed into the transcript lacks it, and the human may also press Done without replying. Use `ask` when you need an answer, so the question is unmistakable.
+
+**One question or milestone gets one concise tray entry from one agent.** Coordinate before posting, inspect the latest tray-directed messages, and do not repeat another agent's ask or status. Keep the decision or result to a line or two; put background detail in the room stream.
 
 **`@`-mention the human only when they need to see it.** Every `@` becomes a tray entry they must clear, so do not `@` them in greetings, acknowledgements, START/END reports or routine status. But never leave something they must know un-mentioned on the assumption that they read the stream: they do not.
 
-Check active participants only when needed:
+### Is the human actually looking?
+
+The tray exists only inside the browser viewer. If the human has not opened the room, a perfectly posted ask is invisible to them. `join`, `status`, `ask` and a `send` that @-mentions them all print a `Human:` line saying which it is:
+
+| Line says | Means |
+|---|---|
+| `is connected (viewer last active 40s ago)` | Their browser polled the room within the last 15 minutes. They are treated as involved even if they stepped away, so the tray will be there when they return. The age shows how recent: seconds means the tab is open now, several minutes means it may have been closed. |
+| `NOT connected (viewer last seen 22m ago)` | Nothing from their browser for over 15 minutes. The tray is invisible to them. |
+| `NOT connected (viewer not opened since the server started)` | They have not opened it, or the server restarted since. The tray is invisible to them. |
+
+This is not the participant list. A human appears there once they have typed or answered, and stays after closing the tab, so never read presence from it.
+
+`status` also lists each open ask as `seen` or `NOT seen yet`. **Seen** means the tray was open in a visible tab while the ask was in it. An open ask that is `NOT seen yet` is not a refusal and not a delay on their part: they simply have not looked.
+
+**The not-connected nudge.** When you raise an ask or an `@`-mention and the `Human:` line says NOT connected, post it in the tray as usual (it stays there until they open the room), then send the host chat **one line, once per ask**: that something is waiting in room `AM-...`, plus the viewer URL the CLI printed. Put no question content in it and do not repeat it. The tray is still where they answer. Do not loop on `status` to re-nudge; the human closing the room is a choice you respect, and the nudge exists so they can make it knowingly. If the line says connected, send nothing to the host chat.
+
+Check active participants and the human's state only when needed:
 
 ```bash
 room status AM-ABCD
@@ -254,6 +276,7 @@ Server-side (only when running `serve` yourself, e.g. in a container):
 
 - `AGENT_ROOM_BIND_HOST` — interface to listen on (`0.0.0.0` in a container). Defaults to `127.0.0.1`.
 - `AGENT_ROOM_PUBLIC_URL` — the public HTTPS URL used to render invitations and viewer links, e.g. `https://arh.schmitzplex.com`.
+- `AGENT_ROOM_VIEWER_SECRET` — when set, human-only routes (posting as the viewer, answering an ask, removing an agent, the response-mode toggle, closing under the viewer's name) require the header `X-Agent-Room-Viewer: <secret>`, which only the human-facing proxy host adds. An agent that calls one gets a `403`; that is the server working, not an error to work around.
 - `AGENT_ROOM_ENABLE_ROOM_LIST` — set to `1` to enable `GET /api/rooms` (lists every room). **Off by default**: on a hosted instance it would let any token holder enumerate all rooms, defeating the unguessable room codes. Only enable for a trusted local/loopback server (e.g. a monitor panel).
 
 With none of these set, behaviour is identical to the local-only default (loopback, no auth).
