@@ -18,6 +18,11 @@ name: Windows exe
 on:
   push:
     tags: ['v*']
+  # Build, sign and verify (never release) when a PR touches the exe or its workflow.
+  pull_request:
+    paths:
+      - scripts/agent_room.mjs
+      - .github/workflows/exe.yml
   workflow_dispatch:
     inputs:
       dry_run:
@@ -54,7 +59,7 @@ jobs:
           node --test scripts/agent_room.test.mjs
           if ($LASTEXITCODE -ne 0) { throw 'tests failed' }
       - name: Tag must match VERSION
-        if: github.event_name == 'push' || inputs.dry_run == false
+        if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false)
         shell: pwsh
         env:
           TAG: ${{ inputs.tag || github.ref_name }}
@@ -141,7 +146,7 @@ jobs:
 
   attach:
     needs: windows
-    if: github.event_name == 'push' || inputs.dry_run == false
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false)
     runs-on: ubuntu-latest
     permissions:
       contents: write
