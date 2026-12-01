@@ -50,6 +50,8 @@ In a normal (non-admin) PowerShell, from a clone of this repo:
 ```
 
 It downloads the latest release exe with `gh` (or pass `-ExePath` for a copy you already have), refuses anything without a valid Authenticode signature or whose SHA-256 differs from the release checksum, installs it to `~\.agent-room\bin\agent-room.exe`, and installs the skill text for Claude Code and Codex. The skill uses the exe automatically when it is present and falls back to Bun or Node otherwise. `agent-room.exe version` prints the version and confirms it is the compiled build.
+The exe is hardened so it cannot be turned back into a general-purpose runtime: the workflow renames the Bun runtime-mode variables inside the binary (`BUN_BE_BUN`, `BUN_OPTIONS`, `BUN_INSPECT`) before signing, builds with config-file autoload off, and tests the signed file against `BUN_BE_BUN`, `BUN_OPTIONS`, `NODE_OPTIONS`, a `bunfig.toml` preload, `-e` and `run`. A build fails if any of them runs other code.
+
 
 Maintainer setup for signing (one time): in this repo create a GitHub environment named `release` with variables `AZURE_CLIENT_ID`, `AZURE_TENANT_ID` and `AZURE_SUBSCRIPTION_ID` (the same values as git-updater's), and add a federated credential for `repo:TeeJS/agent-room-hosted:environment:release` to that Azure app registration. Run the workflow from the Actions tab as a dry run first.
 
