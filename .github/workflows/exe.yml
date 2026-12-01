@@ -1,0 +1,162 @@
+name: Windows exe
+
+# Builds the single-file Agent Room client (agent-room.exe, compiled with Bun, so the
+# machine running it needs no Node or Bun), signs it with Azure Trusted Signing, and
+# proves it is signed and still runs. Nothing is built on a developer PC.
+#
+#   - Actions tab -> "Windows exe" -> Run workflow (DRY RUN by default): builds, signs and
+#     verifies, keeps the exe as a workflow artifact. No release is touched.
+#   - Push a tag vX.Y.Z (must equal VERSION in scripts/agent_room.mjs): the same build, then
+#     the exe is attached to that tag's release (a DRAFT release is created if there is none).
+#
+# Signing uses the 'release' environment: variables AZURE_CLIENT_ID, AZURE_TENANT_ID,
+# AZURE_SUBSCRIPTION_ID (OIDC, no stored secret). The Azure app registration needs a
+# federated credential for subject  repo:TeeJS/agent-room-hosted:environment:release
+# and the "Artifact Signing Certificate Profile Signer" role on the signing account.
+# Same account and profile as git-updater's release.yml.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build and sign only (no release changes)
+        type: boolean
+        default: true
+      tag:
+        description: Tag whose release gets the exe when not a dry run (e.g. v0.11.0)
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    environment: release
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      SIGNING_ENDPOINT: https://eus.codesigning.azure.net/
+      SIGNING_ACCOUNT: openquakesigning
+      SIGNING_PROFILE: openquake-public
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      # The server/CLI tests run on Node (preinstalled on the runner); the shipped exe never needs it.
+      - name: Tests
+        shell: pwsh
+        run: |
+          node --test scripts/agent_room.test.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'tests failed' }
+      - name: Tag must match VERSION
+        if: github.event_name == 'push' || inputs.dry_run == false
+        shell: pwsh
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          $m = Select-String -Path scripts/agent_room.mjs -Pattern '^const VERSION = "([^"]+)";' | Select-Object -First 1
+          $version = $m.Matches[0].Groups[1].Value
+          if ($env:TAG -ne "v$version") { throw "Tag $env:TAG does not match VERSION v$version." }
+      - name: Compile
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          bun build --compile --target=bun-windows-x64 scripts/agent_room.mjs --outfile dist/agent-room.exe
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path dist/agent-room.exe)) { throw 'compile failed' }
+      # The signing library runs on .NET 8.
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Azure login (OIDC, no stored secret)
+        uses: azure/login@v3
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Signing library and metadata (pinned, verified)
+        shell: pwsh
+        run: |
+          $zip = "$env:RUNNER_TEMP\signing-client.zip"
+          Invoke-WebRequest 'https://api.nuget.org/v3-flatcontainer/microsoft.trusted.signing.client/1.0.95/microsoft.trusted.signing.client.1.0.95.nupkg' -OutFile $zip
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne '3bfcf1e0a3cb42af1692f0a8ed45c15de070c2de86f28a59b2795d904d8a920f') { throw "signing client package hash mismatch: $hash" }
+          Expand-Archive $zip "$env:RUNNER_TEMP\signing-client"
+          New-Item -ItemType Directory -Force .signing\dlib-x64 | Out-Null
+          Copy-Item "$env:RUNNER_TEMP\signing-client\bin\x64\*" .signing\dlib-x64\ -Recurse
+          # Only the Azure CLI login that azure/login just made; every other credential type is excluded.
+          $meta = [ordered]@{
+            Endpoint = $env:SIGNING_ENDPOINT
+            CodeSigningAccountName = $env:SIGNING_ACCOUNT
+            CertificateProfileName = $env:SIGNING_PROFILE
+            ExcludeCredentials = @('EnvironmentCredential', 'WorkloadIdentityCredential', 'ManagedIdentityCredential',
+              'SharedTokenCacheCredential', 'VisualStudioCredential', 'VisualStudioCodeCredential',
+              'AzurePowerShellCredential', 'AzureDeveloperCliCredential', 'InteractiveBrowserCredential')
+          }
+          [IO.File]::WriteAllText("$PWD\.signing\metadata.json", ($meta | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
+      - name: Sign
+        shell: pwsh
+        run: |
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.*\x64\signtool.exe" | Sort-Object FullName | Select-Object -Last 1
+          if (-not $signtool) { throw 'signtool.exe not found on the runner' }
+          for ($i = 1; $i -le 3; $i++) {
+            & $signtool.FullName sign /v /fd SHA256 /tr http://timestamp.acs.microsoft.com /td SHA256 /dlib "$PWD\.signing\dlib-x64\Azure.CodeSigning.Dlib.dll" /dmdf "$PWD\.signing\metadata.json" dist\agent-room.exe
+            if ($LASTEXITCODE -eq 0) { break }
+            if ($i -eq 3) { throw 'signtool failed 3 times' }
+            Start-Sleep -Seconds 2
+          }
+      # Checked on the file itself, not the log: the signature must be valid, and the exe must
+      # still run afterwards (signing a compiled exe can break its embedded payload).
+      - name: Verify signature and smoke-test the signed exe
+        shell: pwsh
+        run: |
+          $s = Get-AuthenticodeSignature dist\agent-room.exe
+          if ($s.Status -ne 'Valid') { throw "agent-room.exe is not validly signed: $($s.Status) $($s.StatusMessage)" }
+          "signed  ($($s.SignerCertificate.Subject))"
+          $out = (& dist\agent-room.exe version) -join "`n"
+          "$out"
+          if ($out -notmatch '^Agent Room \S+ \(compiled\)') { throw "signed exe did not run as the Agent Room client: $out" }
+      # A compiled Bun exe must not turn back into a general-purpose runtime for agents.
+      - name: Exe must not act as a general runtime
+        shell: pwsh
+        run: |
+          $env:BUN_BE_BUN = '1'
+          $out = (& dist\agent-room.exe version) -join "`n"
+          if ($out -notmatch '^Agent Room \S+ \(compiled\)') { throw "BUN_BE_BUN changed the exe's behavior: $out" }
+          "ok: BUN_BE_BUN has no effect"
+      - name: SHA-256
+        shell: pwsh
+        run: (Get-FileHash dist\agent-room.exe -Algorithm SHA256).Hash.ToLower() + '  agent-room.exe' | Tee-Object dist\agent-room.exe.sha256
+      - uses: actions/upload-artifact@v7
+        with:
+          name: agent-room-windows-x64
+          path: |
+            dist/agent-room.exe
+            dist/agent-room.exe.sha256
+          if-no-files-found: error
+
+  attach:
+    needs: windows
+    if: github.event_name == 'push' || inputs.dry_run == false
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: agent-room-windows-x64
+          path: artifacts
+      - name: Attach to the release (a draft is created if none exists)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "$TAG" \
+              --notes "Signed Windows client (agent-room.exe, no Node or Bun needed). Replace these notes before publishing."
+          fi
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber artifacts/agent-room.exe artifacts/agent-room.exe.sha256

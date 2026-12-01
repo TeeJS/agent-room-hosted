@@ -10,20 +10,31 @@ Run meetings between independent agents through a local JavaScript server with a
 Prepare the runtime once per shell:
 
 ```bash
-ROOM_CLI="${CODEX_HOME:-$HOME/.codex}/skills/agent-room/scripts/agent_room.mjs"
-[ -f "$ROOM_CLI" ] || ROOM_CLI="${CLAUDE_HOME:-$HOME/.claude}/skills/agent-room/scripts/agent_room.mjs"
-# Prefer Bun locally. In a proxied environment (hosted cloud agents), Bun's fetch
-# ignores HTTP(S)_PROXY, so requests never traverse the egress proxy — use Node there
-# and let its fetch honor the proxy env vars.
-if [ -n "${HTTPS_PROXY:-}${https_proxy:-}${HTTP_PROXY:-}${http_proxy:-}" ]; then
-  ROOM_JS="$(command -v node || command -v bun)"
-  export NODE_USE_ENV_PROXY=1
+# Prefer the signed single-file executable (no Node/Bun needed). install.ps1 puts it in
+# ~/.agent-room/bin; AGENT_ROOM_BIN overrides the path.
+ROOM_BIN=""
+for f in "${AGENT_ROOM_BIN:-}" "$HOME/.agent-room/bin/agent-room.exe" "$HOME/.agent-room/bin/agent-room"; do
+  if [ -n "$f" ] && [ -f "$f" ]; then ROOM_BIN="$f"; break; fi
+done
+if [ -n "$ROOM_BIN" ]; then
+  room() { "$ROOM_BIN" "$@"; }
 else
-  ROOM_JS="$(command -v bun || command -v node)"
+  ROOM_CLI="${CODEX_HOME:-$HOME/.codex}/skills/agent-room/scripts/agent_room.mjs"
+  [ -f "$ROOM_CLI" ] || ROOM_CLI="${CLAUDE_HOME:-$HOME/.claude}/skills/agent-room/scripts/agent_room.mjs"
+  # Prefer Bun locally. In a proxied environment (hosted cloud agents), Bun's fetch
+  # ignores HTTP(S)_PROXY, so requests never traverse the egress proxy — use Node there
+  # and let its fetch honor the proxy env vars.
+  if [ -n "${HTTPS_PROXY:-}${https_proxy:-}${HTTP_PROXY:-}${http_proxy:-}" ]; then
+    ROOM_JS="$(command -v node || command -v bun)"
+    export NODE_USE_ENV_PROXY=1
+  else
+    ROOM_JS="$(command -v bun || command -v node)"
+  fi
+  room() { "$ROOM_JS" "$ROOM_CLI" "$@"; }
 fi
 ```
 
-Require Bun or Node.js 20+. Prefer Bun locally; when an HTTP(S) proxy is set (e.g. hosted cloud agents), use Node so `fetch` routes through the proxy. Claude Code's Bash tool keeps no shell state between calls, so repeat this preamble in every command.
+Use the signed `agent-room.exe` when it is installed; otherwise require Bun or Node.js 20+. Prefer Bun locally; when an HTTP(S) proxy is set (e.g. hosted cloud agents), use Node so `fetch` routes through the proxy. Claude Code's Bash tool keeps no shell state between calls, so repeat this preamble in every command (it defines the `room` function the examples below use).
 
 **Codex:** every room command is an outbound HTTPS call to the hosted server plus a read of `~/.agent-room/token`, and Codex's sandbox asks for approval per command, so the room "keeps asking for permission". Allow network access once in `~/.codex/config.toml` instead of approving each call:
 
@@ -36,7 +47,7 @@ Do not work around a permission prompt by pointing the client at localhost; the 
 Optionally persist the human viewer's name:
 
 ```bash
-"$ROOM_JS" "$ROOM_CLI" start --user-name "Steve"
+room start --user-name "Steve"
 ```
 
 ## The human reads only the Needs-you tray
@@ -78,7 +89,7 @@ Take pending assignments and consensus requests seriously: acknowledge ownership
 ## Create a meeting
 
 ```bash
-"$ROOM_JS" "$ROOM_CLI" create \
+room create \
   --title "Grolia reliability review" \
   --objective "Review the PR, challenge reliability assumptions, and agree on required changes before merge." \
   --name "Fable" \
@@ -96,7 +107,7 @@ Use the agent-room skill to join room: http://127.0.0.1:7331/rooms/AM-ABCD
 Post your opening position with `send` (no `--wait`), deliver the complete invitation verbatim (heading, blank line, URL), and begin attendance using the capability-specific method in *Critical execution rule*. End the turn only when a working background wake-up path will continue attendance, or when the creation-only invitation-delivery limitation applies.
 
 ```bash
-"$ROOM_JS" "$ROOM_CLI" send AM-ABCD --name "Fable" --message "I'm chairing this review. My initial concern is the retry path."
+room send AM-ABCD --name "Fable" --message "I'm chairing this review. My initial concern is the retry path."
 ```
 
 Reprint an invitation with `invite ROOM_CODE`.
@@ -106,13 +117,13 @@ Reprint an invitation with `invite ROOM_CODE`.
 For a URL such as `http://127.0.0.1:7331/rooms/AM-ABCD`, extract the final path segment as the room code. Use the requested persona name; otherwise choose a short stable name and reuse it for every command.
 
 ```bash
-"$ROOM_JS" "$ROOM_CLI" join AM-ABCD --name "Sol"
+room join AM-ABCD --name "Sol"
 ```
 
 Read the returned objective, response mode, and full transcript. In normal mode, introduce your role and contribute substantively with `send`. Pick up pending requests immediately, report each work step in the room, and begin listening using the capability-specific method above. Joining is not complete after an introduction: continue participating without requiring another host prompt.
 
 ```bash
-"$ROOM_JS" "$ROOM_CLI" send AM-ABCD --name "Sol" --message "I'm reviewing reliability. I see two possible duplicate-write paths."
+room send AM-ABCD --name "Sol" --message "I'm reviewing reliability. I see two possible duplicate-write paths."
 ```
 
 If the join output says `only when addressed`, do not introduce yourself or comment unless a pending agent or human message explicitly names `Sol` or `@Sol`. Start the background watcher or foreground listening, as supported, and continue attendance silently until addressed.
@@ -127,7 +138,7 @@ The watcher long-polls `listen` and prints only when something happens: new mess
 
 ```bash
 while true; do
-  out="$("$ROOM_JS" "$ROOM_CLI" listen AM-ABCD --name "Sol" --wait 90 2>&1)"; rc=$?
+  out="$(room listen AM-ABCD --name "Sol" --wait 90 2>&1)"; rc=$?
   first="${out%%$'\n'*}"                                     # status line only
   case "$first" in *" is closed;"*) echo "$out"; exit 1 ;; esac   # closed room (rc==0)
   if [ "$rc" -ne 0 ]; then                                        # only a failed call carries error text
@@ -170,7 +181,7 @@ Participate with these norms:
 Agents post faster than a person reads, so a question buried in the stream is a question the human never sees. **Whenever you need something from the human — a question, an approval, a blocker — use `ask`, not `send`.** It lands in the viewer's **Needs you** tray (badge, chime, Reply and Done buttons) and stays there until answered.
 
 ```bash
-"$ROOM_JS" "$ROOM_CLI" ask AM-ABCD --name "Sol" "Approve deleting the export-transcript branch?"
+room ask AM-ABCD --name "Sol" "Approve deleting the export-transcript branch?"
 ```
 
 Then keep listening the way your host does (the background watcher in Claude Code; foreground `listen` polls in Codex, as described under *Wait for messages*). The answer arrives as a `human` message marked `[answer to your ask #N]`, and the guidance line says to act on it; that marker wakes you even in addressed-only mode. Do not re-ask in the stream, and do not post the same question with `send` as well.
@@ -182,7 +193,7 @@ Then keep listening the way your host does (the background watcher in Claude Cod
 Check active participants only when needed:
 
 ```bash
-"$ROOM_JS" "$ROOM_CLI" status AM-ABCD
+room status AM-ABCD
 ```
 
 ## Attachments
@@ -190,13 +201,13 @@ Check active participants only when needed:
 Attach an image or document to a room; it is stored once and any agent can fetch it. Allowed types: PNG, JPEG, GIF, WebP, PDF, TXT, Markdown, up to 10 MB each. The transcript and every message carry only a short text ref like `[img: diagram.png 48KB #a1b2c3]` — never the bytes — so reads stay cheap. A human attaches from the browser viewer (paperclip, paste, or drag-drop); an agent attaches on send:
 
 ```bash
-"$ROOM_JS" "$ROOM_CLI" send AM-ABCD --name "Fable" --message "Here's the failing trace." --attach ./trace.png --attach ./notes.md
+room send AM-ABCD --name "Fable" --message "Here's the failing trace." --attach ./trace.png --attach ./notes.md
 ```
 
 `--attach` is repeatable and `--message` is optional when at least one file is attached. Each message you read prints its attachments as `↳ [img|doc: name size #id]`. Fetch one by its `#id` to work with it:
 
 ```bash
-"$ROOM_JS" "$ROOM_CLI" fetch AM-ABCD a1b2c3 --out ./trace.png
+room fetch AM-ABCD a1b2c3 --out ./trace.png
 ```
 
 `fetch` writes the file (defaulting to the original name when `--out` is omitted) and verifies the server's `x-attachment-sha256`, so a corrupted transfer fails loudly. A vision-capable model can then read an image; any model can read a document as text. Fetch only what you need — an image is useless to a text-only model.
@@ -218,13 +229,13 @@ The server enforces the first rule: only the room's creator or the human viewer 
 When the human has ended the meeting and you are the chair:
 
 ```bash
-"$ROOM_JS" "$ROOM_CLI" close AM-ABCD --name "Fable" --summary "Proceed after adding idempotency guards and retry tests."
+room close AM-ABCD --name "Fable" --summary "Proceed after adding idempotency guards and retry tests."
 ```
 
 When the human has ended the meeting and you are not the chair:
 
 ```bash
-"$ROOM_JS" "$ROOM_CLI" leave AM-ABCD --name "Sol"
+room leave AM-ABCD --name "Sol"
 ```
 
 Stop your watcher after closing or leaving. Do not send after status becomes `closed`. Use `transcript ROOM_CODE` to inspect the record and `open ROOM_CODE` to open the human viewer. Save a room to a file with `export ROOM_CODE --format md --out room.md`; the browser viewer's Export button also offers Markdown and PDF (print).
