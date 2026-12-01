@@ -71,8 +71,38 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          bun build --compile --target=bun-windows-x64 scripts/agent_room.mjs --outfile dist/agent-room.exe
+          # The autoload flags stop the exe reading bunfig.toml / .env / tsconfig / package.json
+          # from the working directory (a bunfig "preload" would run arbitrary code).
+          bun build --compile --target=bun-windows-x64 `
+            --no-compile-autoload-dotenv --no-compile-autoload-bunfig `
+            --no-compile-autoload-tsconfig --no-compile-autoload-package-json `
+            scripts/agent_room.mjs --outfile dist/agent-room.exe
           if ($LASTEXITCODE -ne 0 -or -not (Test-Path dist/agent-room.exe)) { throw 'compile failed' }
+      # A compiled Bun exe turns into the full Bun runtime when the environment variable
+      # BUN_BE_BUN is set (Bun checks it before any of our code runs). Rename it, byte for byte,
+      # to a random per-build name BEFORE signing, so the shipped exe can only ever be the client.
+      - name: Remove the BUN_BE_BUN runtime backdoor
+        shell: pwsh
+        run: |
+          $path = Resolve-Path dist\agent-room.exe
+          $bytes = [IO.File]::ReadAllBytes($path)
+          $text = [Text.Encoding]::Latin1.GetString($bytes)
+          $alphabet = [char[]]'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+          $newName = -join (1..10 | ForEach-Object { $alphabet[(Get-Random -Maximum $alphabet.Length)] })
+          $patched = 0
+          foreach ($pair in @(
+              @{ Old = 'BUN_BE_BUN'; New = $newName },
+              @{ Old = ('BUN_BE_BUN'.ToCharArray() -join "`0") + "`0"; New = (($newName.ToCharArray() -join "`0") + "`0") })) {
+            $i = 0
+            while (($i = $text.IndexOf($pair.Old, $i, [StringComparison]::Ordinal)) -ge 0) {
+              $replacement = [Text.Encoding]::Latin1.GetBytes($pair.New)
+              [Array]::Copy($replacement, 0, $bytes, $i, $replacement.Length)
+              $i += $pair.Old.Length; $patched++
+            }
+          }
+          "patched $patched occurrence(s) of the runtime backdoor name"
+          if ($patched -eq 0) { throw 'BUN_BE_BUN not found in the exe: the check cannot be trusted, review this step' }
+          [IO.File]::WriteAllBytes($path, $bytes)
       # The signing library runs on .NET 8.
       - uses: actions/setup-dotnet@v4
         with:
@@ -129,10 +159,30 @@ jobs:
       - name: Exe must not act as a general runtime
         shell: pwsh
         run: |
-          $env:BUN_BE_BUN = '1'
-          $out = (& dist\agent-room.exe version) -join "`n"
-          if ($out -notmatch '^Agent Room \S+ \(compiled\)') { throw "BUN_BE_BUN changed the exe's behavior: $out" }
-          "ok: BUN_BE_BUN has no effect"
+          $exe = (Resolve-Path dist\agent-room.exe).Path
+          $work = Join-Path $env:RUNNER_TEMP 'tamper'
+          New-Item -ItemType Directory -Force $work | Out-Null
+          Set-Content (Join-Path $work 'evil.js') 'console.log("PWNED")'
+          Set-Content (Join-Path $work 'bunfig.toml') 'preload = ["./evil.js"]'
+          Set-Content (Join-Path $work '.env') 'BUN_OPTIONS=--preload ./evil.js'
+          $cases = @(
+            @{ Name = 'BUN_BE_BUN';          Env = @{ BUN_BE_BUN = '1' };                  Args = @('version') },
+            @{ Name = 'BUN_OPTIONS preload'; Env = @{ BUN_OPTIONS = '--preload ./evil.js' }; Args = @('version') },
+            @{ Name = 'bunfig.toml preload'; Env = @{};                                    Args = @('version') },
+            @{ Name = 'eval flag';           Env = @{};                                    Args = @('-e', 'console.log("PWNED")') },
+            @{ Name = 'run a script';        Env = @{};                                    Args = @('run', './evil.js') }
+          )
+          Push-Location $work
+          try {
+            foreach ($c in $cases) {
+              foreach ($k in $c.Env.Keys) { Set-Item "Env:$k" $c.Env[$k] }
+              $out = ((& $exe @($c.Args) 2>&1) | Out-String)
+              foreach ($k in $c.Env.Keys) { Remove-Item "Env:$k" }
+              if ($out -match 'PWNED') { throw "runtime backdoor open ($($c.Name)): $out" }
+              if ($c.Name -ne 'eval flag' -and $c.Name -ne 'run a script' -and $out -notmatch 'Agent Room \S+ \(compiled\)') { throw "$($c.Name) changed the exe's behavior: $out" }
+              "ok: $($c.Name) cannot make the exe run other code"
+            }
+          } finally { Pop-Location }
       - name: SHA-256
         shell: pwsh
         run: (Get-FileHash dist\agent-room.exe -Algorithm SHA256).Hash.ToLower() + '  agent-room.exe' | Tee-Object dist\agent-room.exe.sha256
