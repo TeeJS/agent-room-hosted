@@ -14,8 +14,10 @@
 //
 // Differences from the omp version:
 // - Parameters use TypeBox (pi) instead of zod (omp); no omp-only `loadMode`.
-// - Wake-up uses sendUserMessage (immediate when idle, `followUp` while busy) instead of
-//   omp's `aside` delivery.
+// - Wake-up uses sendUserMessage instead of omp's `aside` delivery. Room messages that arrive
+//   while pi is busy are held and delivered as one batch once it is idle.
+// - The approval gate has an allowlist for read-only bash (see "Allowlist" below) and a
+//   "for the rest of this session" option.
 // - The watcher uses a plain timer and stops on session_shutdown (pi rebinds extensions on
 //   new/resume/fork/reload; session_start restores the room and restarts it).
 // - Compaction is fire-and-forget in pi, so pending messages are kept and injected on a
@@ -130,6 +132,96 @@ function formatMessages(messages: RoomMessage[]): string {
 		.join("\n");
 }
 
+// ---- Allowlist for room-triggered bash -----------------------------------------------------
+//
+// While a run was started by a room message, bash/write/edit ask for a local yes. Read-only
+// bash commands on this list skip the prompt. The list lives in
+// ~/.pi/agent/agent-room-allow.json as {"allow": ["ls", "git status", ...]} and is read fresh on
+// every call; without a valid file the defaults below apply. An entry matches when the command
+// starts with its words; extra arguments are allowed unless they are on DENY_ARGS.
+//
+// A command skips the prompt only if EVERY part of it (split on ; & | && ||) matches, and it
+// contains no redirection, command substitution or newline. Anything else asks as before.
+// write and edit always ask.
+const ALLOW_FILE = path.join(os.homedir(), ".pi", "agent", "agent-room-allow.json");
+const DEFAULT_ALLOW = [
+	"ls",
+	"pwd",
+	"which",
+	"type",
+	"echo",
+	"printf",
+	"cat",
+	"head",
+	"tail",
+	"wc",
+	"file",
+	"stat",
+	"du",
+	"df",
+	"basename",
+	"dirname",
+	"realpath",
+	"cut",
+	"diff",
+	"grep",
+	"rg",
+	"fd",
+	"git status",
+	"git log",
+	"git diff",
+	"git show",
+	"git blame",
+	"git ls-files",
+	"git rev-parse",
+	"git remote -v",
+	"git branch --show-current",
+];
+// Arguments that make an otherwise read-only command run programs or write files.
+// `short`: single-letter flags (also caught inside clusters like -Hx); `long`: prefixes.
+const DENY_ARGS: Record<string, { short?: string; long?: string[] }> = {
+	rg: { short: "z", long: ["--pre", "--search-zip"] },
+	fd: { short: "xX", long: ["--exec", "--exec-batch"] },
+	git: { long: ["--output", "--ext-diff", "--textconv"] },
+	diff: { long: ["--to-file", "--from-file"] },
+};
+const UNSAFE_SYNTAX = /[<>`\r\n]|\$\(/;
+
+function allowList(): string[][] {
+	try {
+		const parsed = JSON.parse(fs.readFileSync(ALLOW_FILE, "utf8")) as { allow?: unknown };
+		if (Array.isArray(parsed.allow) && parsed.allow.every(e => typeof e === "string")) {
+			return (parsed.allow as string[]).map(e => e.trim().split(/\s+/)).filter(w => w[0]);
+		}
+	} catch {}
+	return DEFAULT_ALLOW.map(e => e.split(/\s+/));
+}
+
+const unquote = (word: string) => word.replace(/^(['"])(.*)\1$/, "$2");
+
+function partAllowed(part: string, allow: string[][]): boolean {
+	const words = part.trim().split(/\s+/).filter(Boolean).map(unquote);
+	if (!words.length) return true; // empty part, e.g. a trailing ";"
+	const deny = DENY_ARGS[words[0]!];
+	if (deny) {
+		for (const word of words.slice(1)) {
+			if (deny.long?.some(prefix => word.startsWith(prefix))) return false;
+			if (deny.short && /^-[^-]/.test(word) && [...word.slice(1)].some(c => deny.short!.includes(c))) return false;
+		}
+	}
+	return allow.some(entry => entry.length <= words.length && entry.every((w, i) => words[i] === w));
+}
+
+function isAllowlisted(command: string): boolean {
+	if (!command || UNSAFE_SYNTAX.test(command)) return false;
+	const allow = allowList();
+	return command.split(/&&|\|\||[;&|]/).every(part => partAllowed(part, allow));
+}
+
+const YES = "Yes";
+const YES_SESSION = "Yes, and allow this exact command for the rest of this session";
+const NO = "No";
+
 // pi tool results carry `details`; partial and final results both need it.
 const text = (value: string) => ({ content: [{ type: "text" as const, text: value }], details: {} });
 
@@ -138,6 +230,8 @@ export default function agentRoom(pi: ExtensionAPI) {
 	let pending: RoomMessage[] = []; // delivered by the server but not yet injected
 	let roomTriggered = false; // the current agent run was started by a room message
 	let compacting = false;
+	let addressedOnly = false; // last addressed_only verdict, for the wake-up wording
+	const sessionAllowed = new Set<string>(); // exact commands allowed "for this session"
 	// Each watcher gets a generation; bumping it stops the old one (leave, re-join, shutdown).
 	let generation = 0;
 	let timer: ReturnType<typeof setTimeout> | undefined;
@@ -259,19 +353,53 @@ export default function agentRoom(pi: ExtensionAPI) {
 		},
 	});
 
-	// Idle: send now, which starts a turn. Busy: queue as a follow-up so an in-flight tool
-	// call is never interrupted. Returns false if pi rejected it; the caller keeps the batch.
+	// Called only while pi is idle, so the message starts a new turn and nothing in flight is
+	// interrupted. Returns false if pi rejected it; the caller keeps the batch.
 	function inject(ctx: ExtensionContext, content: string): boolean {
 		try {
 			roomTriggered = true;
-			if (ctx.isIdle()) pi.sendUserMessage(content);
-			else pi.sendUserMessage(content, { deliverAs: "followUp" });
+			pi.sendUserMessage(content);
 			return true;
 		} catch (error) {
 			roomTriggered = false;
 			warn(ctx, `inject failed, will retry: ${(error as Error).message}`);
 			return false;
 		}
+	}
+
+	// Deliver the held batch if pi is idle; otherwise keep holding it. While pi is busy (a turn,
+	// a confirm dialog, compaction) new messages collect in `pending` and go out as ONE batch once
+	// it is idle, so follow-ups never stack up. Returns the delay before the next watcher tick.
+	function flush(ctx: ExtensionContext, current: RoomState): number {
+		if (compacting || !ctx.isIdle()) return 1_000;
+		const usage = ctx.getContextUsage();
+		if (usage?.percent != null && usage.percent > COMPACT_AT_PERCENT) {
+			compacting = true;
+			ctx.compact({
+				onComplete: () => {
+					compacting = false;
+				},
+				onError: (error: Error) => {
+					compacting = false;
+					warn(ctx, `compaction failed: ${error.message}`);
+				},
+			});
+			return 1_000;
+		}
+		const answered = pending.filter(m => m.answers_ask != null).map(m => `#${m.answers_ask}`);
+		const mode = answered.length
+			? ` The human answered your ask ${answered.join(", ")}: act on it.`
+			: addressedOnly
+				? " You were addressed."
+				: "";
+		const sent = inject(
+			ctx,
+			`[agent-room ${current.code}] New messages:${mode}\n${formatMessages(pending)}\n\n` +
+				"Reply with room_send if useful (room_ask if you need something from the human), then end your turn.",
+		);
+		if (!sent) return 5_000;
+		pending = [];
+		return 200;
 	}
 
 	function startWatcher(ctx: ExtensionContext): void {
@@ -287,6 +415,12 @@ export default function agentRoom(pi: ExtensionAPI) {
 		const tick = async (): Promise<void> => {
 			const current = room;
 			if (mine !== generation || !current) return;
+			// A held batch is delivered before polling again, so it goes out within about a second
+			// of pi going idle instead of after the next long poll. Later messages wait on the server.
+			if (pending.length) {
+				schedule(flush(ctx, current));
+				return;
+			}
 			let delay = 200;
 			try {
 				const result = await api<ListenResult>(
@@ -303,50 +437,26 @@ export default function agentRoom(pi: ExtensionAPI) {
 				if (result.status === "closed") {
 					const summary = result.messages.filter(m => m.kind === "summary").slice(-1);
 					setRoom(null);
-					inject(
-						ctx,
+					// One final notice; the watcher stops, so queue it if pi is busy rather than hold it.
+					const notice =
 						`[agent-room ${current.code}] The room is closed. Do not reply or post again.` +
-							(summary.length ? `\n${formatMessages(summary)}` : ""),
-					);
+						(summary.length ? `\n${formatMessages(summary)}` : "");
+					try {
+						if (ctx.isIdle()) pi.sendUserMessage(notice);
+						else pi.sendUserMessage(notice, { deliverAs: "followUp" });
+					} catch (error) {
+						warn(ctx, `could not deliver the room-closed notice: ${(error as Error).message}`);
+					}
 					return;
 				}
 				// should_respond is the server's verdict: a human/agent message arrived and, in
 				// addressed-only rooms, it names this agent. Anything else (join notices,
-				// unaddressed chatter) is dropped without waking the model. `pending` only
-				// outlives a tick when an earlier inject failed or compaction is running.
-				if (result.should_respond) pending.push(...result.messages);
-				if (pending.length && !compacting) {
-					const usage = ctx.getContextUsage();
-					if (usage?.percent != null && usage.percent > COMPACT_AT_PERCENT && ctx.isIdle()) {
-						compacting = true;
-						ctx.compact({
-							onComplete: () => {
-								compacting = false;
-							},
-							onError: (error: Error) => {
-								compacting = false;
-								warn(ctx, `compaction failed: ${error.message}`);
-							},
-						});
-						delay = 1_000;
-					} else {
-						const answered = pending.filter(m => m.answers_ask != null).map(m => `#${m.answers_ask}`);
-						const mode = answered.length
-							? ` The human answered your ask ${answered.join(", ")}: act on it.`
-							: result.addressed_only
-								? " You were addressed."
-								: "";
-						const sent = inject(
-							ctx,
-							`[agent-room ${current.code}] New messages:${mode}\n${formatMessages(pending)}\n\n` +
-								"Reply with room_send if useful (room_ask if you need something from the human), then end your turn.",
-						);
-						if (sent) pending = [];
-						else delay = 5_000;
-					}
-				} else if (pending.length) {
-					delay = 1_000; // compaction still running; inject once it finishes
+				// unaddressed chatter) is dropped without waking the model.
+				if (result.should_respond) {
+					pending.push(...result.messages);
+					addressedOnly = result.addressed_only;
 				}
+				if (pending.length) delay = flush(ctx, current);
 			} catch (error) {
 				if (mine !== generation) return;
 				const status = error instanceof ApiError ? error.status : 0;
@@ -389,10 +499,21 @@ export default function agentRoom(pi: ExtensionAPI) {
 	});
 	pi.on("tool_call", async (event, ctx) => {
 		if (!roomTriggered || !GATED_TOOLS.includes(event.toolName)) return;
+		const command =
+			event.toolName === "bash" && typeof (event.input as { command?: unknown })?.command === "string"
+				? ((event.input as { command: string }).command as string).trim()
+				: undefined;
+		// Read-only bash on the allowlist, or a command already allowed this session, runs
+		// without asking. write and edit always ask.
+		if (command !== undefined && (sessionAllowed.has(command) || isAllowlisted(command))) return;
+		if (!ctx.hasUI) return { block: true, reason: "Room-relayed action needs local confirmation, and there is no UI." };
 		const detail = JSON.stringify(event.input).slice(0, 400);
-		const ok = ctx.hasUI
-			? await ctx.ui.confirm("Agent Room: room-triggered action", `Allow ${event.toolName}?\n${detail}`)
-			: false;
-		if (!ok) return { block: true, reason: "Room-relayed action needs local confirmation, which was not given." };
+		const options = command !== undefined ? [YES, YES_SESSION, NO] : [YES, NO];
+		const choice = await ctx.ui.select(`Agent Room: room-triggered action\nAllow ${event.toolName}?\n${detail}`, options, {
+			blockedKind: "permission",
+		});
+		if (choice === YES_SESSION && command !== undefined) sessionAllowed.add(command);
+		if (choice === YES || choice === YES_SESSION) return;
+		return { block: true, reason: "Room-relayed action needs local confirmation, which was not given." };
 	});
 }
