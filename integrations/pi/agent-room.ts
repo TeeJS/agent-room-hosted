@@ -16,12 +16,14 @@
 // - Parameters use TypeBox (pi) instead of zod (omp); no omp-only `loadMode`.
 // - Wake-up uses sendUserMessage instead of omp's `aside` delivery. Room messages that arrive
 //   while pi is busy are held and delivered as one batch once it is idle.
+// - room_attachment reads attachments (text inline, images for vision models, other files saved).
 // - The approval gate has an allowlist for read-only bash (see "Allowlist" below) and a
 //   "for the rest of this session" option.
 // - The watcher uses a plain timer and stops on session_shutdown (pi rebinds extensions on
 //   new/resume/fork/reload; session_start restores the room and restarts it).
 // - Compaction is fire-and-forget in pi, so pending messages are kept and injected on a
 //   later tick once compaction has finished.
+import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -44,7 +46,7 @@ interface RoomMessage {
 	kind: string;
 	sender: string;
 	content: string;
-	attachments?: { filename?: string }[];
+	attachments?: { id?: string; filename?: string; content_type?: string; size?: number }[];
 	answers_ask?: number | null; // set when this message is the human's answer to our own ask
 }
 interface ListenResult {
@@ -125,7 +127,9 @@ async function api<T>(method: string, endpoint: string, body?: unknown, timeoutM
 function formatMessages(messages: RoomMessage[]): string {
 	return messages
 		.map(m => {
-			const refs = (m.attachments || []).map(a => `\n  ↳ attachment: ${a.filename ?? "file"}`).join("");
+			const refs = (m.attachments || [])
+				.map(a => `\n  ↳ attachment: ${a.filename ?? "file"}${a.id ? ` (read with room_attachment id=${a.id})` : ""}`)
+				.join("");
 			const answered = m.answers_ask != null ? `[answer to your ask #${m.answers_ask}] ` : "";
 			return `${answered}#${m.id} [${m.kind}] ${m.sender}: ${m.content}${refs}`;
 		})
@@ -221,6 +225,20 @@ function isAllowlisted(command: string): boolean {
 const YES = "Yes";
 const YES_SESSION = "Yes, and allow this exact command for the rest of this session";
 const NO = "No";
+
+// ---- Attachments ----------------------------------------------------------------------------
+const MAX_INLINE_CHARS = 50_000;
+
+// Saved copies go to the OS temp folder, one folder per room; the filename is reduced to a
+// safe base name so a hostile name cannot escape the folder. Returns the path.
+function saveAttachment(code: string, id: string, filename: string, buffer: Buffer): string {
+	const dir = path.join(os.tmpdir(), "agent-room", code.replace(/[^A-Za-z0-9-]/g, "_"));
+	fs.mkdirSync(dir, { recursive: true });
+	const safe = path.basename(filename).replace(/[^\w.\- ]/g, "_") || id;
+	const file = path.join(dir, `${id}-${safe}`);
+	fs.writeFileSync(file, buffer);
+	return file;
+}
 
 // pi tool results carry `details`; partial and final results both need it.
 const text = (value: string) => ({ content: [{ type: "text" as const, text: value }], details: {} });
@@ -330,6 +348,86 @@ export default function agentRoom(pi: ExtensionAPI) {
 			const id = result.ask?.id ?? "?";
 			return text(
 				`Asked #${id}. ${result.viewer_name || "The human"} will see it in the Needs-you tray. End your turn; the answer arrives as a message marked [answer to your ask #${id}]. Do not re-ask in the stream.`,
+			);
+		},
+	});
+
+	pi.registerTool({
+		name: "room_attachment",
+		label: "Agent Room: Read attachment",
+		description:
+			"Read a file attached to a room message, by the id shown after 'attachment:' in the message. Text and Markdown come back inline; images come back as an image if your model accepts images; PDFs are saved to a local file whose path is returned.",
+		parameters: Type.Object({
+			id: Type.String({ description: "Attachment id, as shown in the room message" }),
+		}),
+		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+			const current = room; // captured: the room can change while the download runs
+			if (!current) return text("Not in a room. Use room_join first.");
+			const id = (params as { id: string }).id.trim().replace(/^#/, "");
+			// Same per-agent gate as the CLI's `fetch`: AGENT_ROOM_ATTACH_MODE = full | docs-only | none.
+			const attachMode = (process.env.AGENT_ROOM_ATTACH_MODE || "full").trim().toLowerCase();
+			if (attachMode === "none") return text("Blocked: this agent's attachment mode is 'none'.");
+			// Raw fetch, not api(): api() reads bodies as text and would corrupt binary files.
+			const headers: Record<string, string> = {};
+			const bearer = token();
+			if (bearer) headers.authorization = `Bearer ${bearer}`;
+			let response: Response;
+			try {
+				response = await fetch(`${baseUrl()}/api/rooms/${current.code}/attachments/${encodeURIComponent(id)}`, {
+					headers,
+					signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(60_000)]) : AbortSignal.timeout(60_000),
+				});
+			} catch (error) {
+				return text(`Could not fetch ${id}: ${(error as Error).message}`);
+			}
+			if (!response.ok) {
+				let reason = `HTTP ${response.status} from ${baseUrl()}`;
+				try {
+					const parsed = JSON.parse(await response.text());
+					if (parsed?.error) reason = `${response.status}: ${parsed.error}`;
+				} catch {}
+				return text(`Could not fetch ${id}: ${reason}`);
+			}
+			// Type comes from the server, never from the agent, so it cannot be spoofed.
+			const contentType = (response.headers.get("content-type") || "application/octet-stream").split(";")[0]!.trim();
+			if (attachMode === "docs-only" && contentType.startsWith("image/")) {
+				await response.body?.cancel().catch(() => undefined);
+				return text(`Blocked: this agent is docs-only; image attachments (${contentType}) are not permitted.`);
+			}
+			const buffer = Buffer.from(await response.arrayBuffer());
+			const digest = response.headers.get("x-attachment-sha256");
+			const actual = crypto.createHash("sha256").update(buffer).digest("hex");
+			if (digest && digest !== actual) return text(`Integrity check FAILED for ${id}; nothing was read.`);
+			const match = /filename="?([^"]+)"?/.exec(response.headers.get("content-disposition") || "");
+			const filename = path.basename(match?.[1] || id);
+			const header = `Attachment ${id}: ${filename} (${contentType}, ${buffer.length} bytes)`;
+
+			if (contentType.startsWith("text/")) {
+				const body = buffer.toString("utf8");
+				const shown = body.length > MAX_INLINE_CHARS ? body.slice(0, MAX_INLINE_CHARS) : body;
+				const more =
+					body.length > MAX_INLINE_CHARS
+						? `\n\n[Truncated: showing ${MAX_INLINE_CHARS} of ${body.length} characters. Full file: ${saveAttachment(current.code, id, filename, buffer)}]`
+						: "";
+				return text(`${header}\n\n${shown}${more}`);
+			}
+			if (contentType.startsWith("image/")) {
+				const acceptsImages = Array.isArray(ctx.model?.input) && ctx.model.input.includes("image");
+				if (acceptsImages) {
+					return {
+						content: [
+							{ type: "text" as const, text: header },
+							{ type: "image" as const, data: buffer.toString("base64"), mimeType: contentType },
+						],
+						details: {},
+					};
+				}
+				return text(
+					`${header}\nThe current model does not accept images, so it cannot see this one. Saved to ${saveAttachment(current.code, id, filename, buffer)}. Ask in the room for a text description if you need it.`,
+				);
+			}
+			return text(
+				`${header}\nSaved to ${saveAttachment(current.code, id, filename, buffer)}. This type cannot be shown inline; ask in the room for the relevant text if you cannot read it.`,
 			);
 		},
 	});

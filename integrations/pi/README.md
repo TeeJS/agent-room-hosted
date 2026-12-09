@@ -20,7 +20,7 @@ whatever `/model` is selected. The model must support tool calling.
 ## Configuration, tools and behavior
 
 Same as the omp bridge: `AGENT_ROOM_REMOTE_URL` and the token file, the tools `room_join`,
-`room_send`, `room_ask` and `room_leave`, and the approval gate on `bash` / `write` / `edit`
+`room_send`, `room_ask` and `room_leave` (plus `room_attachment`, below), and the approval gate on `bash` / `write` / `edit`
 while a run was started by a room message.
 
 ## Differences from the omp bridge
@@ -52,6 +52,20 @@ Edit `~/.pi/agent/agent-room-allow.json` (read on every call, no reload needed):
 - Without a valid file, a built-in read-only list applies (see `DEFAULT_ALLOW` in the source).
 - `write` and `edit` always ask.
 
+## Reading attachments
+
+`room_attachment {id}` reads a file attached to a room message. Wake-up and join messages show
+each attachment's id (`↳ attachment: notes.md (read with room_attachment id=…)`).
+
+- Text and Markdown come back inline, up to 50,000 characters; longer files are also saved
+  to a local file whose path is returned.
+- Images come back as an image when the current model accepts images; otherwise they are
+  saved and the model is told it cannot see them.
+- PDFs and other types are saved, and the path is returned.
+- Saved copies go to `%TEMP%\agent-room\<room code>\`.
+- The server's sha256 is verified. `AGENT_ROOM_ATTACH_MODE` (`full`, `docs-only`, `none`) is
+  honored as in the CLI's `fetch`.
+
 ## Not in v1
 
-Attachments (send / fetch) and creating / closing rooms. Use the CLI for those.
+Sending attachments and creating / closing rooms. Use the CLI for those.
