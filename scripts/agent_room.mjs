@@ -64,6 +64,7 @@ const ATTACH_DIR = process.env.AGENT_ROOM_ATTACH_DIR || path.join(DATA_DIR, "att
 // to at least 16m on both the human and API hosts, or uploads are rejected before arrival.
 const ATTACH_MAX_BYTES = 10 * 1024 * 1024;
 const ATTACH_MAX_UPLOAD_BYTES = 15 * 1024 * 1024;
+const INLINE_TEXT_ATTACHMENT_TYPES = ["text/plain", "text/markdown"];
 const ATTACH_TYPES = {
   "image/png": { ext: "png", image: true },
   "image/jpeg": { ext: "jpg", image: true },
@@ -631,7 +632,7 @@ async function route(request, response) {
     }); return;
   }
 
-  // Download an attachment. Access matches the transcript itself (GET /api/rooms/CODE):
+  // Serve an attachment. Access matches the transcript itself (GET /api/rooms/CODE):
   // the unguessable room code is the capability and the reverse proxy enforces the
   // bearer/Authelia lane — so the browser <img> tag works with just the human cookie and
   // any token holder who knows the code can fetch, exactly as they can already read messages.
@@ -642,10 +643,13 @@ async function route(request, response) {
     let stat;
     try { stat = fs.statSync(file); } catch { json(response, 404, { error: "Attachment file missing" }); return; }
     const asciiName = String(entry.filename || entry.id).replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_");
+    const viewAsText = INLINE_TEXT_ATTACHMENT_TYPES.includes(entry.content_type);
+    const disposition = viewAsText || isImageType(entry.content_type) ? "inline" : "attachment";
     const headers = {
-      "content-type": entry.content_type || "application/octet-stream",
+      "content-type": viewAsText ? "text/plain; charset=utf-8" : (entry.content_type || "application/octet-stream"),
+      ...(viewAsText ? { "x-content-type-options": "nosniff" } : {}),
       "content-length": stat.size,
-      "content-disposition": `${isImageType(entry.content_type) ? "inline" : "attachment"}; filename="${asciiName}"`,
+      "content-disposition": `${disposition}; filename="${asciiName}"`,
       "cache-control": "private, max-age=31536000, immutable",
     };
     // Surface the digest so a fetching agent can verify integrity in a single request
@@ -1110,7 +1114,25 @@ const fmtBytes=n=>{n=Number(n)||0;if(n<1024)return n+'B';if(n<1048576)return Mat
 const isImg=ct=>/^image\\//.test(ct||'');
 const attachmentsUrl='/api/rooms/'+encodeURIComponent(code)+'/attachments';
 const attUrl=id=>attachmentsUrl+'/'+encodeURIComponent(id);
-function attHtml(m){const a=m.attachments||[];if(!a.length)return '';return '<div class="atts">'+a.map(x=>{const u=attUrl(x.id);return isImg(x.content_type)?'<a class="att-img" href="'+u+'" target="_blank" rel="noopener"><img loading="lazy" src="'+u+'" alt="'+esc(x.filename)+'"></a>':'<a class="att-doc" href="'+u+'" target="_blank" rel="noopener" download="'+esc(x.filename)+'">'+docIcon+'<span>'+esc(x.filename)+'</span><em>'+fmtBytes(x.size)+'</em></a>'}).join('')+'</div>'}
+const inlineTextAttachmentTypes = ${JSON.stringify(INLINE_TEXT_ATTACHMENT_TYPES)};
+function attHtml(message) {
+  const attachments = message.attachments || [];
+  if (!attachments.length) return '';
+  const links = attachments.map(file => {
+    const url = attUrl(file.id);
+    const filename = esc(file.filename);
+    if (isImg(file.content_type)) {
+      return '<a class="att-img" href="'+url+'" target="_blank" rel="noopener"><img loading="lazy" src="'+url+'" alt="'+filename+'"></a>';
+    }
+    const viewAsText = inlineTextAttachmentTypes.includes(file.content_type);
+    // A distinct URL avoids reusing a cached download response for an existing attachment.
+    const href = viewAsText ? url+'?view=1' : url;
+    const download = viewAsText ? '' : ' download="'+filename+'"';
+    return '<a class="att-doc" href="'+href+'" target="_blank" rel="noopener"'+download+'>'+
+      docIcon+'<span>'+filename+'</span><em>'+fmtBytes(file.size)+'</em></a>';
+  });
+  return '<div class="atts">'+links.join('')+'</div>';
+}
 function renderPeople(list,active){ROOM.participants=list;el('count').textContent=list.length;el('people').innerHTML=list.length?list.map(p=>'<div class="person '+(p.name===active?'active':'')+'" style="--person:'+esc(p.color||colorFor(p.name))+'"><div class="person-avatar">'+esc(p.name.slice(0,1).toUpperCase())+'</div><div class="person-copy"><div class="person-name">'+esc(p.name)+'</div><div class="person-role">'+(p.role==='human'?'Human':'Agent')+'</div></div>'+(p.role!=='human'&&isOpen()?'<button class="person-remove" type="button" data-name="'+esc(p.name)+'" title="Remove '+esc(p.name)+' from this room" aria-label="Remove '+esc(p.name)+'">×</button>':'<span class="presence"></span>')+'</div>').join(''):'<div class="objective">No active participants</div>'}
 function renderRemoved(list){ROOM.removed=Array.isArray(list)?list:[];el('removedLabel').hidden=!ROOM.removed.length;el('removed').innerHTML=ROOM.removed.map(n=>'<div class="person removed"><div class="person-avatar">'+esc(n.slice(0,1).toUpperCase())+'</div><div class="person-copy"><div class="person-name">'+esc(n)+'</div><div class="person-role">Removed</div></div>'+(isOpen()?'<button class="person-readmit" type="button" data-name="'+esc(n)+'" title="Allow '+esc(n)+' to rejoin">Re-admit</button>':'')+'</div>').join('')}
 const F=(u,o={})=>fetch(u,{redirect:'manual',cache:'no-store',...o});
