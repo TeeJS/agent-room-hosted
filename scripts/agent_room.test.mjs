@@ -469,6 +469,35 @@ test("a file-only tray answer is delivered once and wakes the original asker", a
   assert.equal(await download.text(), "notes");
 });
 
+test("TXT and Markdown attachments open as plain text while PDFs download", async () => {
+  const { code } = await securedRoom("attachment-disposition");
+  const files = [
+    { filename: "notes.txt", type: "text/plain", servedAs: "text/plain; charset=utf-8", disposition: "inline" },
+    { filename: "notes.md", type: "text/markdown", servedAs: "text/plain; charset=utf-8", disposition: "inline" },
+    { filename: "notes.pdf", type: "application/pdf", servedAs: "application/pdf", disposition: "attachment" },
+  ];
+  const content = "# Notes\n<em>Literal markup</em> and caf\u00e9";
+  const endpoint = `/api/rooms/${code}/attachments`;
+
+  for (const { filename, type, servedAs, disposition } of files) {
+    const uploaded = await hapi("POST", endpoint, {
+      filename,
+      content_type: type,
+      data_base64: Buffer.from(content).toString("base64"),
+    });
+    assert.equal(uploaded.status, 201, filename);
+    const file = await uploaded.json();
+    assert.equal(file.content_type, type, filename);
+
+    const response = await hapi("GET", `${endpoint}/${file.id}`);
+    assert.equal(response.status, 200, filename);
+    assert.equal(response.headers.get("content-type"), servedAs, filename);
+    assert.equal(response.headers.get("content-disposition"), `${disposition}; filename="${filename}"`, filename);
+    if (disposition === "inline") assert.equal(response.headers.get("x-content-type-options"), "nosniff", filename);
+    assert.equal(await response.text(), content, filename);
+  }
+});
+
 test("an attachment reference from another room leaves the ask open", async () => {
   const { code } = await securedRoom("tray-invalid-file");
   const { code: other } = await securedRoom("tray-other-room");
