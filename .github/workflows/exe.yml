@@ -221,7 +221,7 @@ jobs:
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "$TAG" \
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" --title "$TAG" \
               --notes "Signed Windows client (agent-room.exe, no Node or Bun needed). Replace these notes before publishing."
           fi
           gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber artifacts/agent-room.exe artifacts/agent-room.exe.sha256
