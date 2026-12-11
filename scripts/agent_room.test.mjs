@@ -268,6 +268,7 @@ async function viewerScript(code) {
   const html = await (await fetch(`${BASE}/rooms/${code}`)).text();
   const script = /<script>([\s\S]*)<\/script>/.exec(html);
   assert.ok(script, "viewer page has an inline script");
+  assert.doesNotThrow(() => new Function(script[1]), "the emitted viewer script parses");
   return script[1];
 }
 
@@ -436,6 +437,53 @@ test("with a viewer secret, human-only routes are refused on the agent lane and 
   // A refused call changes nothing: the forged answer above never became a message.
   const transcript = await (await sapi("GET", `/api/rooms/${askRoom.code}`)).json();
   assert.equal(transcript.messages.filter((m) => m.kind === "human").length, 1, "only the human-lane answer is in the transcript");
+});
+
+test("a file-only tray answer is delivered once and wakes the original asker", async () => {
+  const { code } = await securedRoom("tray-file-answer");
+  await hapi("POST", "/api/rooms/"+code+"/mode", { addressed_only: true });
+  const { ask } = await (await sapi("POST", "/api/rooms/"+code+"/ask", {
+    name: "Sol", content: "Please send the notes.",
+  })).json();
+  const uploaded = await hapi("POST", "/api/rooms/"+code+"/attachments", {
+    filename: "notes.txt", content_type: "text/plain", data_base64: Buffer.from("notes").toString("base64"),
+  });
+  assert.equal(uploaded.status, 201);
+  const file = await uploaded.json();
+  const endpoint = "/api/rooms/"+code+"/asks/"+ask.id+"/answer";
+  const body = { attachments: [file.id] };
+
+  assert.equal((await sapi("POST", endpoint, body)).status, 403);
+  const responses = await Promise.all([hapi("POST", endpoint, body), hapi("POST", endpoint, body)]);
+  assert.deepEqual(responses.map(response => response.status), [200, 200]);
+
+  const poll = await (await sapi("GET", "/api/rooms/"+code+"/messages?name=Sol")).json();
+  assert.equal(poll.addressed_only, true);
+  assert.equal(poll.should_respond, true);
+  assert.equal(poll.asks.length, 0);
+  const replies = poll.messages.filter(message => message.kind === "human");
+  assert.equal(replies.length, 1);
+  assert.equal(replies[0].answers_ask, ask.id);
+  assert.deepEqual(replies[0].attachments, [file]);
+  const download = await sapi("GET", "/api/rooms/"+code+"/attachments/"+file.id);
+  assert.equal(await download.text(), "notes");
+});
+
+test("an attachment reference from another room leaves the ask open", async () => {
+  const { code } = await securedRoom("tray-invalid-file");
+  const { code: other } = await securedRoom("tray-other-room");
+  const { ask } = await (await sapi("POST", "/api/rooms/"+code+"/ask", {
+    name: "Sol", content: "Please send the notes.",
+  })).json();
+  const file = await (await hapi("POST", "/api/rooms/"+other+"/attachments", {
+    filename: "notes.txt", content_type: "text/plain", data_base64: Buffer.from("notes").toString("base64"),
+  })).json();
+  const endpoint = "/api/rooms/"+code+"/asks/"+ask.id+"/answer";
+  const response = await hapi("POST", endpoint, { answer: "See notes.", attachments: [file.id] });
+  assert.equal(response.status, 400);
+  const transcript = await (await sapi("GET", "/api/rooms/"+code)).json();
+  assert.equal(transcript.asks.find(entry => entry.id === ask.id)?.status, "open");
+  assert.equal(transcript.messages.some(message => message.kind === "human"), false);
 });
 
 test("with a viewer secret, an agent cannot join, send, ask or create a room under the viewer's name", async () => {

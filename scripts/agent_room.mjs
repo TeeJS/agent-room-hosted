@@ -811,7 +811,13 @@ async function route(request, response) {
     const askId = Number(parts[4]);
     const action = parts[5];
     const answer = String(body.answer || "").trim().slice(0, 20000);
-    if (action === "answer" && !answer) { json(response, 400, { error: "answer is required" }); return; }
+    const attachmentIds = body.attachments ?? [];
+    if (action === "answer" && !Array.isArray(attachmentIds)) {
+      json(response, 400, { error: "Attachments must be a list of IDs" }); return;
+    }
+    if (action === "answer" && !answer && !attachmentIds.length) {
+      json(response, 400, { error: "Answer text or an attachment is required" }); return;
+    }
     const outcome = await withLock(() => {
       const freshState = loadState();
       const freshRoom = freshState.rooms[code];
@@ -823,11 +829,17 @@ async function route(request, response) {
       const who = String(freshRoom.viewer_name || "User").trim().slice(0, 80) || "User";
       let message = null;
       if (action === "answer") {
+        const storedAttachments = freshRoom.attachments || {};
+        if (attachmentIds.some((id) => typeof id !== "string" || !Object.hasOwn(storedAttachments, id))) {
+          return { status: 400, body: { error: "An attachment was not found in this room" }, changed: false };
+        }
         if (!freshRoom.participants.some((person) => sameName(person.name, who))) {
           freshRoom.participants.push({ name: who, role: "human", joined_at: now(), color: nextParticipantColor(freshRoom) });
           addMessage(freshRoom, "Room", `${who} joined the meeting.`, "system");
         }
         message = addMessage(freshRoom, who, `@${ask.sender} ${answer}`, "human");
+        const attachments = resolveAttachments(freshRoom, [...new Set(attachmentIds)], message.id);
+        if (attachments.length) message.attachments = attachments;
         ask.answer = answer; ask.answer_message_id = message.id; ask.status = "answered";
       } else {
         ask.status = "dismissed";
@@ -1035,6 +1047,49 @@ const ICONS = {
   bell: icon("M12 22a2.5 2.5 0 0 0 2.45-2h-4.9A2.5 2.5 0 0 0 12 22Zm7-6V11c0-3.07-1.63-5.64-4.5-6.32V4a2.5 2.5 0 0 0-5 0v.68C6.63 5.36 5 7.92 5 11v5l-2 2v1h18v-1l-2-2Z"),
 };
 
+function renderMessageText(container, content) {
+  const text = String(content ?? "");
+  const closing = { ")": "(", "]": "[", "}": "{" };
+  const document = container.ownerDocument;
+  let offset = 0;
+
+  for (const match of text.matchAll(/(?<![\p{L}\p{N}_:/])https?:\/\/[^\s<>"'\\]+/giu)) {
+    const candidate = match[0];
+    const balance = { "(": 0, "[": 0, "{": 0 };
+    for (const char of candidate) {
+      if (Object.hasOwn(balance, char)) balance[char]++;
+      if (Object.hasOwn(closing, char)) balance[closing[char]]--;
+    }
+
+    let end = candidate.length;
+    while (end > 0) {
+      const tail = candidate[end - 1];
+      if (/[.,!?;:]/.test(tail)) {
+        end--;
+      } else if (balance[closing[tail]] < 0) {
+        balance[closing[tail]]++;
+        end--;
+      } else {
+        break;
+      }
+    }
+
+    const label = candidate.slice(0, end);
+    let url;
+    try { url = new URL(label); } catch { continue; }
+    if (url.protocol !== "http:" && url.protocol !== "https:") continue;
+    const anchor = document.createElement("a");
+    anchor.href = url.href;
+    anchor.target = "_blank";
+    anchor.rel = "noopener noreferrer";
+    anchor.textContent = label;
+    container.append(text.slice(offset, match.index), anchor);
+    offset = match.index + label.length;
+  }
+
+  container.append(text.slice(offset));
+}
+
 function meetingPage(room) {
   const code = JSON.stringify(room.code);
   const initial = JSON.stringify(publicRoom(room)).replace(/</g, "\\u003c");
@@ -1044,13 +1099,17 @@ function meetingPage(room) {
 .atts{display:flex;flex-wrap:wrap;gap:10px;margin-top:9px}.att-img{display:block;max-width:320px;line-height:0}.att-img img{max-width:320px;max-height:280px;border-radius:10px;border:1px solid var(--line);display:block}.att-doc{display:inline-flex;align-items:center;gap:8px;background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:8px 11px;color:var(--text);text-decoration:none;font-size:13px;max-width:100%}.att-doc:hover{border-color:#3c4450;background:var(--surface2)}.att-doc svg{width:18px;height:18px;fill:var(--muted);flex:0 0 auto}.att-doc span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.att-doc em{color:var(--muted);font-style:normal;font-size:11px;flex:0 0 auto}
 .pending{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 9px 3px}.chip{display:inline-flex;align-items:center;gap:6px;background:var(--surface2);border:1px solid var(--line);border-radius:8px;padding:5px 9px;font-size:12px;color:var(--text);max-width:240px}.chip span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.chip em{color:var(--muted);font-style:normal;flex:0 0 auto}.chip button{border:0;background:none;color:var(--muted);cursor:pointer;font-size:15px;line-height:1;padding:0;flex:0 0 auto}.chip button:hover{color:#ff8e87}.attach-btn{width:46px;height:46px;flex:0 0 auto;border:1px solid var(--line);border-radius:13px;background:var(--surface);color:var(--muted);cursor:pointer;display:grid;place-items:center;transition:.15s}.attach-btn:hover{background:var(--surface2);color:var(--text)}.attach-btn svg{width:20px;height:20px;fill:currentColor}.attach-btn:disabled{opacity:.45;cursor:not-allowed}body.dragging .composer{outline:2px dashed var(--blue);outline-offset:-6px;border-radius:10px}
 .button.needs .badge{min-width:18px;height:18px;padding:0 5px;border-radius:999px;background:#68717d;color:#0b0f16;font-size:11px;font-weight:800;display:grid;place-items:center}.button.needs.hot{background:#3a2d12;border-color:#8a6a1e;color:#ffd27a}.button.needs.hot .badge{background:#F2B134;color:#1a1200}.needs-panel{position:fixed;top:70px;right:0;bottom:0;width:min(440px,100vw);background:var(--rail);border-left:1px solid var(--line);display:grid;grid-template-rows:auto auto minmax(0,1fr);z-index:40;box-shadow:-12px 0 40px rgba(0,0,0,.35)}.needs-panel[hidden]{display:none}@media(min-width:1140px){body.needs-docked .needs-panel{width:400px;box-shadow:none;z-index:5}body.needs-docked .conversation{margin-right:400px}}.needs-head-actions{display:flex;gap:8px}.needs-dock{height:32px;border:1px solid var(--line);border-radius:8px;background:var(--surface);color:var(--text);cursor:pointer;font:600 12px inherit;padding:0 10px}@media(max-width:1139px){.needs-dock{display:none}}.needs-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:14px 16px;border-bottom:1px solid var(--line)}.needs-head h2{margin:0;font-size:12px;font-weight:800;letter-spacing:.12em;text-transform:uppercase;color:#ffd27a}.needs-close{width:32px;height:32px;border:1px solid var(--line);border-radius:8px;background:var(--surface);color:var(--text);cursor:pointer;font-size:16px}.needs-tools{display:flex;align-items:center;gap:8px;padding:10px 16px;border-bottom:1px solid var(--line);font-size:12px;color:var(--muted)}.needs-tools label{display:inline-flex;align-items:center;gap:6px;cursor:pointer;color:var(--text)}.needs-tools select{height:30px;border:1px solid var(--line);border-radius:8px;background:var(--surface);color:var(--text);font:12px inherit;padding:0 8px}.needs-tools .chime-test{height:30px;border:1px solid var(--line);border-radius:8px;background:var(--surface);color:var(--text);padding:0 10px;cursor:pointer;font:12px inherit}.needs-list{overflow:auto;padding:14px 16px;display:flex;flex-direction:column;gap:12px}.ask{--person:#F2B134;background:var(--surface);border:1px solid color-mix(in srgb,var(--person) 40%,var(--line));border-left:3px solid var(--person);border-radius:12px;padding:12px 13px;display:grid;gap:8px}.ask-head{display:flex;align-items:baseline;gap:8px;font-size:12px}.ask-name{font-weight:750;color:var(--person)}.ask-tag{font-size:9px;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);border:1px solid var(--line);border-radius:999px;padding:3px 6px;white-space:nowrap}.ask-time{color:#69717d;font-size:10px;margin-left:auto}.ask-text{font-size:14px;line-height:1.5;color:#dce1e7;white-space:pre-wrap;overflow-wrap:anywhere}.ask textarea{width:100%;min-height:42px;max-height:140px;resize:vertical;border:1px solid var(--line);border-radius:10px;padding:9px 11px;background:var(--bg);color:var(--text);font:13px/1.4 inherit;outline:none}.ask textarea:focus{border-color:#F2B134;box-shadow:0 0 0 3px rgba(242,177,52,.14)}.ask-actions{display:flex;gap:8px;justify-content:flex-end}.ask-actions button{height:34px;border-radius:9px;padding:0 12px;font:600 12px inherit;cursor:pointer;border:1px solid var(--line);background:var(--surface2);color:var(--text)}.ask-actions .ask-send{background:#F2B134;border-color:#F2B134;color:#1a1200}.ask-actions button:disabled{opacity:.45;cursor:not-allowed}.needs-empty{color:var(--muted);font-size:13px;padding:24px 8px;text-align:center}.message.ask .message-text{background:rgba(242,177,52,.08);border:1px solid rgba(242,177,52,.35);border-radius:4px 13px 13px 13px;padding:11px 13px}.message.ask .message-role{color:#ffd27a;border-color:rgba(242,177,52,.5)}
+.message-text a,.ask-text a{color:#93b6ff;text-decoration:underline;overflow-wrap:anywhere}
+.pending[hidden]{display:none}.ask .pending{margin:0}.ask-actions .attach-btn{width:34px;height:34px;margin-right:auto;padding:0}.ask.drop-target{outline:2px dashed var(--blue);outline-offset:-4px}
 </style></head><body><div class="app"><header class="top"><div class="title"><h1>${escapeHtml(room.title)}</h1><div class="meta"><span class="status-dot"></span><span id="status">${escapeHtml(room.status)}</span><span>·</span><span>${escapeHtml(room.code)}</span><span>·</span><span id="clock"></span><span>·</span><span id="updated" title="Time of the last successful update from the server"></span></div></div><div class="actions"><button class="button mode" id="mode" title="Agents only respond when named"><span class="mode-light"></span><span>Only when addressed</span></button><button class="button needs" id="needs" title="Questions and approvals agents need from you" aria-expanded="false">${ICONS.bell}<span>Needs you</span><span class="badge" id="needsCount">0</span></button><button class="button" id="export">${ICONS.download}<span>Export</span></button><button class="button" id="copy">${ICONS.copy}<span>Copy invite</span></button><button class="button close-room" id="closeRoom" title="Close this room for everyone" ${room.status === "closed" ? "disabled" : ""}>${ICONS.close}<span>Close room</span></button><button class="button leave" id="leave" title="Leave room">${ICONS.hangup}</button></div></header><main class="workspace"><aside class="rail"><div class="rail-label">Objective</div><div class="objective">${escapeHtml(room.objective)}</div><div class="rail-label">In this room · <span id="count">${room.participants.length}</span></div><div class="people" id="people"></div><div class="rail-label removed-label" id="removedLabel" hidden>Removed</div><div class="people" id="removed"></div></aside><section class="conversation"><div class="thread" id="thread"><div class="thread-inner"><div class="dayline">Live transcript</div><div id="messages"></div></div></div><form class="composer" id="composer"><div class="composer-inner"><label class="composer-label" for="message">Message as ${escapeHtml(room.viewer_name || "User")}</label><div class="pending" id="pending" hidden></div><div class="composer-row"><input type="file" id="file" accept="image/png,image/jpeg,image/gif,image/webp,application/pdf,text/plain,text/markdown,.png,.jpg,.jpeg,.gif,.webp,.pdf,.txt,.md" multiple hidden><button type="button" class="attach-btn" id="attach" title="Attach image or document (or paste / drag one in)" aria-label="Attach a file" ${room.status === "closed" ? "disabled" : ""}>${ICONS.clip}</button><textarea id="message" rows="1" maxlength="20000" placeholder="Add to the conversation…" ${room.status === "closed" ? "disabled" : ""}></textarea><button class="send" id="send" type="submit" aria-label="Send" ${room.status === "closed" ? "disabled" : ""}>↑</button></div></div></form></section></main></div><aside class="needs-panel" id="needsPanel" hidden aria-label="Needs you"><div class="needs-head"><h2>Needs you</h2><div class="needs-head-actions"><button type="button" class="needs-dock" id="needsDock" title="Dock beside the chat, or float over it">Float</button><button type="button" class="needs-close" id="needsClose" aria-label="Close panel">×</button></div></div><div class="needs-tools"><label><input type="checkbox" id="chimeOn"> Chime</label><select id="chimeSound" aria-label="Chime sound"><option value="ding">Ding</option><option value="chord">Chord</option><option value="knock">Knock</option><option value="pulse">Pulse</option></select><button type="button" class="chime-test" id="chimeTest" title="Play the chime">Test</button></div><div class="needs-list" id="needsList"></div></aside><div class="banner" id="banner" hidden role="alert"><span id="bannerText"></span><button id="bannerAction" type="button"></button></div><div class="toast" id="toast"></div>
 <script>const ROOM=${initial};const code=${code};let cursor=0;let addressedOnly=Boolean(ROOM.addressed_only);const colors=['#5B8CFF','#FF6B5E','#34C77B','#F2B134','#A970FF','#20B8CC','#F05DAA','#78C442','#F28A3E','#6E79FF'];const el=id=>document.getElementById(id);const esc=s=>s==null?'':String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');const colorFor=s=>ROOM.participants.find(p=>p.name===s)?.color||colors[[...s].reduce((a,c)=>a+c.charCodeAt(0),0)%colors.length];const timeOf=s=>new Date(s).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});const participantFor=name=>ROOM.participants.find(p=>p.name===name)||{name,role:name===ROOM.viewer_name?'human':'agent',color:colorFor(name)};
+${renderMessageText.toString()}
 const isOpen=()=>el('status').textContent!=='closed';
 const docIcon='<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 2a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8l-6-6H6Zm7 1.5L18.5 9H13V3.5Z"/></svg>';
 const fmtBytes=n=>{n=Number(n)||0;if(n<1024)return n+'B';if(n<1048576)return Math.round(n/1024)+'KB';return (n/1048576).toFixed(1)+'MB'};
 const isImg=ct=>/^image\\//.test(ct||'');
-const attUrl=id=>'/api/rooms/'+encodeURIComponent(code)+'/attachments/'+encodeURIComponent(id);
+const attachmentsUrl='/api/rooms/'+encodeURIComponent(code)+'/attachments';
+const attUrl=id=>attachmentsUrl+'/'+encodeURIComponent(id);
 function attHtml(m){const a=m.attachments||[];if(!a.length)return '';return '<div class="atts">'+a.map(x=>{const u=attUrl(x.id);return isImg(x.content_type)?'<a class="att-img" href="'+u+'" target="_blank" rel="noopener"><img loading="lazy" src="'+u+'" alt="'+esc(x.filename)+'"></a>':'<a class="att-doc" href="'+u+'" target="_blank" rel="noopener" download="'+esc(x.filename)+'">'+docIcon+'<span>'+esc(x.filename)+'</span><em>'+fmtBytes(x.size)+'</em></a>'}).join('')+'</div>'}
 function renderPeople(list,active){ROOM.participants=list;el('count').textContent=list.length;el('people').innerHTML=list.length?list.map(p=>'<div class="person '+(p.name===active?'active':'')+'" style="--person:'+esc(p.color||colorFor(p.name))+'"><div class="person-avatar">'+esc(p.name.slice(0,1).toUpperCase())+'</div><div class="person-copy"><div class="person-name">'+esc(p.name)+'</div><div class="person-role">'+(p.role==='human'?'Human':'Agent')+'</div></div>'+(p.role!=='human'&&isOpen()?'<button class="person-remove" type="button" data-name="'+esc(p.name)+'" title="Remove '+esc(p.name)+' from this room" aria-label="Remove '+esc(p.name)+'">×</button>':'<span class="presence"></span>')+'</div>').join(''):'<div class="objective">No active participants</div>'}
 function renderRemoved(list){ROOM.removed=Array.isArray(list)?list:[];el('removedLabel').hidden=!ROOM.removed.length;el('removed').innerHTML=ROOM.removed.map(n=>'<div class="person removed"><div class="person-avatar">'+esc(n.slice(0,1).toUpperCase())+'</div><div class="person-copy"><div class="person-name">'+esc(n)+'</div><div class="person-role">Removed</div></div>'+(isOpen()?'<button class="person-readmit" type="button" data-name="'+esc(n)+'" title="Allow '+esc(n)+' to rejoin">Re-admit</button>':'')+'</div>').join('')}
@@ -1060,19 +1119,107 @@ function hideBanner(){el('banner').hidden=true}
 function expired(){showBanner('Your sign-in session has expired. New messages are not being received.','Sign in again',()=>location.reload())}
 async function jsonOf(response){if(response.type==='opaqueredirect'||response.status===401){expired();const e=new Error('Session expired — sign in again');e.expired=true;throw e}const ct=response.headers.get('content-type')||'';if(!ct.includes('json'))throw new Error('HTTP '+response.status+' from the proxy');return response.json()}
 function markUpdated(){el('updated').textContent='updated '+new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})}
-function addMessage(m,animate=true){cursor=Math.max(cursor,m.id);const item=document.createElement('article');if(!animate)item.style.animation='none';if(m.kind==='system'){item.className='system';item.innerHTML=\`<span>\${esc(m.content)}</span>\`}else{const p=participantFor(m.sender);item.className='message '+m.kind;item.style.setProperty('--person',p.color||colorFor(m.sender));item.innerHTML=\`<div class="message-avatar">\${esc(m.sender.slice(0,1).toUpperCase())}</div><div><div class="message-head"><span class="message-name">\${esc(m.sender)}</span><span class="message-role">\${esc(m.kind==='human'?'Human':m.kind==='summary'?'Decision':m.kind==='ask'?'Needs you':p.role||'Agent')}</span><span class="message-time">\${timeOf(m.created_at)}</span></div><div class="message-text">\${esc(m.content)}</div>\${attHtml(m)}</div>\`}el('messages').appendChild(item);el('thread').scrollTop=el('thread').scrollHeight}
+function addMessage(m,animate=true){cursor=Math.max(cursor,m.id);const item=document.createElement('article');if(!animate)item.style.animation='none';if(m.kind==='system'){item.className='system';item.innerHTML=\`<span>\${esc(m.content)}</span>\`}else{const p=participantFor(m.sender);item.className='message '+m.kind;item.style.setProperty('--person',p.color||colorFor(m.sender));item.innerHTML=\`<div class="message-avatar">\${esc(m.sender.slice(0,1).toUpperCase())}</div><div><div class="message-head"><span class="message-name">\${esc(m.sender)}</span><span class="message-role">\${esc(m.kind==='human'?'Human':m.kind==='summary'?'Decision':m.kind==='ask'?'Needs you':p.role||'Agent')}</span><span class="message-time">\${timeOf(m.created_at)}</span></div><div class="message-text"></div>\${attHtml(m)}</div>\`;renderMessageText(item.querySelector('.message-text'),m.content)}el('messages').appendChild(item);el('thread').scrollTop=el('thread').scrollHeight}
 function renderMode(enabled){addressedOnly=Boolean(enabled);el('mode').classList.toggle('active',addressedOnly);el('mode').setAttribute('aria-pressed',String(addressedOnly));el('message').placeholder=addressedOnly?'Mention an agent by name to request a response…':'Add to the conversation…'}
 function hydrate(){renderMode(addressedOnly);renderPeople(ROOM.participants,ROOM.messages.filter(m=>m.kind==='agent'||m.kind==='human').at(-1)?.sender);renderRemoved(ROOM.removed);ROOM.messages.forEach(m=>addMessage(m,false));renderAsks(ROOM.asks||[],false);if(asks.length)setNeeds(true);markUpdated();el('clock').textContent=new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});setInterval(()=>el('clock').textContent=new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}),30000)}
 let failures=0;
 async function poll(){let closed=false;let delay=350;try{const response=await F(\`/api/rooms/\${code}/messages?after=\${cursor}&wait=25&viewer=1\`);const data=await jsonOf(response);if(!response.ok)throw new Error(data.error||'HTTP '+response.status);failures=0;hideBanner();markUpdated();el('status').textContent=data.status;const active=data.messages.filter(m=>m.kind==='agent'||m.kind==='human').at(-1)?.sender;renderMode(data.addressed_only);renderPeople(data.participants||[],active);renderRemoved(data.removed||ROOM.removed);data.messages.forEach(m=>addMessage(m));if(Array.isArray(data.asks))renderAsks(data.asks,true);closed=data.status==='closed';if(closed){el('message').disabled=true;el('send').disabled=true;el('mode').disabled=true;el('closeRoom').disabled=true;el('attach').disabled=true;renderPeople(data.participants||[],active);renderRemoved(data.removed||ROOM.removed)}}catch(error){if(error.expired)return;failures+=1;delay=Math.min(15000,1000*failures);showBanner('Connection lost ('+error.message+'). Retrying… New messages are not being received.','Reload',()=>location.reload())}if(!closed)setTimeout(poll,delay)}
 function toast(message){el('toast').textContent=message;el('toast').classList.add('show');setTimeout(()=>el('toast').classList.remove('show'),1800)}let pending=[];const ATT_TYPES={png:'image/png',jpg:'image/jpeg',jpeg:'image/jpeg',gif:'image/gif',webp:'image/webp',pdf:'application/pdf',txt:'text/plain',md:'text/markdown'};const ATT_ALLOWED=['image/png','image/jpeg','image/gif','image/webp','application/pdf','text/plain','text/markdown'];const ATT_MAX=10*1048576;
-function renderPending(){const box=el('pending');box.hidden=!pending.length;box.innerHTML=pending.map((p,i)=>'<span class="chip">'+(isImg(p.content_type)?'🖼':'📄')+'<span>'+esc(p.filename)+'</span><em>'+fmtBytes(p.size)+'</em><button type="button" data-i="'+i+'" aria-label="Remove attachment">×</button></span>').join('')}
-function typeOf(file){const ct=(file.type||'').toLowerCase();if(ct&&ATT_ALLOWED.includes(ct))return ct;return ATT_TYPES[(file.name||'').split('.').pop().toLowerCase()]||ct}
-async function uploadFile(file){const ct=typeOf(file);if(!ATT_ALLOWED.includes(ct)){toast('Unsupported: '+(file.name||'file'));return}if(file.size>ATT_MAX){toast((file.name||'file')+' is too big (max 10MB)');return}try{const buf=new Uint8Array(await file.arrayBuffer());let bin='';for(let i=0;i<buf.length;i+=0x8000)bin+=String.fromCharCode.apply(null,buf.subarray(i,i+0x8000));const r=await F('/api/rooms/'+encodeURIComponent(code)+'/attachments',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({filename:file.name||'file',content_type:ct,data_base64:btoa(bin)})});const d=await jsonOf(r);if(!r.ok)throw new Error(d.error||'Upload failed');pending.push(d);renderPending();toast('Attached '+(d.filename||'file'))}catch(e){toast(e.message)}}
-async function handleFiles(files){for(const f of files){if(!isOpen())break;await uploadFile(f)}}
-async function sendViewerMessage(){const content=el('message').value.trim();if(!content&&!pending.length)return;el('send').disabled=true;try{const body={content};if(pending.length)body.attachments=pending.map(p=>p.id);const response=await F(\`/api/rooms/\${code}/viewer/messages\`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});const data=await jsonOf(response);if(!response.ok)throw new Error(data.error||'Could not send message');el('message').value='';pending=[];renderPending();renderPeople(data.participants||ROOM.participants,data.message.sender)}catch(error){toast(error.message)}finally{if(el('status').textContent!=='closed')el('send').disabled=false}}
+function renderPending(box, attachments) {
+  box.hidden = !attachments.length;
+  box.innerHTML = attachments.map((file, index) =>
+    '<span class="chip">'+(isImg(file.content_type)?'🖼':'📄')+'<span>'+esc(file.filename)+'</span>'+
+    '<em>'+fmtBytes(file.size)+'</em><button type="button" data-i="'+index+
+    '" aria-label="Remove '+esc(file.filename)+'">×</button></span>'
+  ).join('');
+}
+
+function removePending(event, box, attachments) {
+  const button = event.target.closest('button[data-i]');
+  if (!button) return;
+  attachments.splice(Number(button.dataset.i), 1);
+  renderPending(box, attachments);
+}
+
+function typeOf(file) {
+  const type = (file.type || '').toLowerCase();
+  if (ATT_ALLOWED.includes(type)) return type;
+  return ATT_TYPES[(file.name || '').split('.').pop().toLowerCase()] || type;
+}
+
+async function uploadFile(file) {
+  const type = typeOf(file);
+  if (!ATT_ALLOWED.includes(type)) {
+    toast('Unsupported: '+(file.name || 'file')); return;
+  }
+  if (file.size > ATT_MAX) {
+    toast((file.name || 'file')+' is too big (max 10MB)'); return;
+  }
+  try {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    let binary = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    }
+    const response = await F(attachmentsUrl, {
+      method: 'POST',
+      headers: {'content-type': 'application/json'},
+      body: JSON.stringify({filename: file.name || 'file', content_type: type, data_base64: btoa(binary)}),
+    });
+    const uploaded = await jsonOf(response);
+    if (!response.ok) throw new Error(uploaded.error || 'Upload failed');
+    return uploaded;
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function handleFiles(files, onUploaded, canUpload = isOpen) {
+  for (const file of files) {
+    if (!canUpload()) break;
+    const uploaded = await uploadFile(file);
+    if (uploaded && canUpload()) {
+      onUploaded(uploaded);
+      toast('Attached '+uploaded.filename);
+    }
+  }
+}
+
+function pasteFiles(event, onFiles) {
+  const items = [...(event.clipboardData?.items || [])];
+  const files = items.filter(item => item.kind === 'file').map(item => item.getAsFile()).filter(Boolean);
+  if (!files.length) return;
+  event.preventDefault();
+  onFiles(files);
+}
+
+function addMainFiles(files) {
+  return handleFiles(files, file => {
+    pending.push(file);
+    renderPending(el('pending'), pending);
+  });
+}
+async function sendViewerMessage(){const content=el('message').value.trim();if(!content&&!pending.length)return;el('send').disabled=true;try{const body={content};if(pending.length)body.attachments=pending.map(p=>p.id);const response=await F(\`/api/rooms/\${code}/viewer/messages\`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});const data=await jsonOf(response);if(!response.ok)throw new Error(data.error||'Could not send message');el('message').value='';pending=[];renderPending(el('pending'),pending);renderPeople(data.participants||ROOM.participants,data.message.sender)}catch(error){toast(error.message)}finally{if(el('status').textContent!=='closed')el('send').disabled=false}}
 el('composer').onsubmit=e=>{e.preventDefault();sendViewerMessage()};el('message').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();sendViewerMessage()}};el('mode').onclick=async()=>{el('mode').disabled=true;try{const response=await F(\`/api/rooms/\${code}/mode\`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({addressed_only:!addressedOnly})});const data=await jsonOf(response);if(!response.ok)throw new Error(data.error||'Could not change mode');renderMode(data.addressed_only);toast(data.addressed_only?'Agents will only reply when named':'Agents may reply normally')}catch(error){toast(error.message)}finally{el('mode').disabled=false}};el('copy').onclick=async()=>{await navigator.clipboard.writeText(ROOM.invitation);toast('Agent invitation copied')};el('leave').onclick=async()=>{try{await fetch(\`/api/rooms/\${code}/viewer/leave\`,{method:'POST',headers:{'content-type':'application/json'},body:'{}'})}finally{location.href='/'}};
-el('attach').onclick=()=>el('file').click();el('file').onchange=e=>{handleFiles([...e.target.files]);e.target.value=''};el('pending').onclick=e=>{const b=e.target.closest('button[data-i]');if(!b)return;pending.splice(Number(b.dataset.i),1);renderPending()};el('message').addEventListener('paste',e=>{const items=[...((e.clipboardData&&e.clipboardData.items)||[])];const files=items.filter(i=>i.kind==='file').map(i=>i.getAsFile()).filter(Boolean);if(files.length){e.preventDefault();handleFiles(files)}});document.addEventListener('dragover',e=>{e.preventDefault();if(isOpen())document.body.classList.add('dragging')});document.addEventListener('dragleave',e=>{if(e.relatedTarget===null)document.body.classList.remove('dragging')});document.addEventListener('drop',e=>{e.preventDefault();document.body.classList.remove('dragging');if(!isOpen())return;const files=[...((e.dataTransfer&&e.dataTransfer.files)||[])];if(files.length)handleFiles(files)});
+el('attach').onclick = () => el('file').click();
+el('file').onchange = event => {
+  addMainFiles([...event.target.files]);
+  event.target.value = '';
+};
+el('pending').onclick = event => removePending(event, el('pending'), pending);
+el('message').onpaste = event => pasteFiles(event, addMainFiles);
+document.addEventListener('dragover', event => {
+  event.preventDefault();
+  document.body.classList.toggle('dragging', isOpen() && !event.target.closest('.needs-panel'));
+});
+document.addEventListener('dragleave', event => {
+  if (event.relatedTarget === null) document.body.classList.remove('dragging');
+});
+document.addEventListener('drop', event => {
+  event.preventDefault();
+  document.body.classList.remove('dragging');
+  if (isOpen() && !event.target.closest('.needs-panel')) addMainFiles([...event.dataTransfer.files]);
+});
 function dlFile(name,text,type){const b=new Blob([text],{type});const u=URL.createObjectURL(b);const a=document.createElement('a');a.href=u;a.download=name;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),1500)}
 async function fetchRoom(){const r=await fetch('/api/rooms/'+code);if(!r.ok)throw new Error('Could not load transcript');return r.json()}
 function roleOf(m){return m.kind==='human'?'Human':m.kind==='summary'?'Decision':m.kind==='ask'?'Ask':'Agent'}
@@ -1094,8 +1241,158 @@ let chime={on:true,sound:'ding'};try{const saved=JSON.parse(localStorage.getItem
 function saveChime(){try{localStorage.setItem('agentroom.chime',JSON.stringify(chime))}catch(e){}}
 let audioCtx=null;function ensureAudio(){try{if(!audioCtx)audioCtx=new (window.AudioContext||window.webkitAudioContext)();if(audioCtx.state==='suspended')audioCtx.resume().catch(()=>{})}catch(e){audioCtx=null}return audioCtx}
 function playChime(name){const c=ensureAudio();if(!c||c.state!=='running')return false;const notes=SOUNDS[name]||SOUNDS.ding;const t0=c.currentTime;notes.forEach(([f,at,dur])=>{const o=c.createOscillator();const g=c.createGain();o.type=name==='knock'?'triangle':'sine';o.frequency.value=f;g.gain.setValueAtTime(0.0001,t0+at);g.gain.exponentialRampToValueAtTime(0.25,t0+at+0.01);g.gain.exponentialRampToValueAtTime(0.0001,t0+at+dur);o.connect(g).connect(c.destination);o.start(t0+at);o.stop(t0+at+dur+0.05)});return true}
-let askKey='';
-function renderAsks(list,live){asks=Array.isArray(list)?list:[];const n=asks.length;const maxId=asks.reduce((m,a)=>Math.max(m,Number(a.id)||0),0);const fresh=live&&seenAskMax!==null&&asks.some(a=>Number(a.id)>seenAskMax);seenAskMax=Math.max(seenAskMax||0,maxId);el('needsCount').textContent=n;el('needs').classList.toggle('hot',n>0);document.title=(n?'('+n+') ':'')+BASE_TITLE;const key=asks.map(a=>a.id).join(',')+'|'+isOpen();if(key===askKey){if(fresh){if(!needsOpen)setNeeds(true);if(chime.on)playChime(chime.sound)}return}askKey=key;const drafts={};const active=document.activeElement;const focusId=active&&active.matches&&active.matches('textarea[data-id]')?active.dataset.id:null;const caret=focusId?[active.selectionStart,active.selectionEnd]:null;el('needsList').querySelectorAll('textarea[data-id]').forEach(t=>{if(t.value)drafts[t.dataset.id]=t.value});el('needsList').innerHTML=n?asks.map(a=>{const p=participantFor(a.sender);return '<div class="ask" data-id="'+esc(a.id)+'" style="--person:'+esc(p.color||colorFor(a.sender))+'"><div class="ask-head"><span class="ask-name">'+esc(a.sender)+'</span><span class="ask-tag">'+(a.implicit?'mentioned you':'ask #'+esc(a.id))+'</span><span class="ask-time">'+timeOf(a.created_at)+'</span></div><div class="ask-text">'+esc(a.content)+'</div><textarea data-id="'+esc(a.id)+'" rows="1" placeholder="Reply to '+esc(a.sender)+'…"'+(isOpen()?'':' disabled')+'></textarea><div class="ask-actions"><button type="button" class="ask-done" data-id="'+esc(a.id)+'">Done</button><button type="button" class="ask-send" data-id="'+esc(a.id)+'"'+(isOpen()?'':' disabled')+'>Send</button></div></div>'}).join(''):'<div class="needs-empty">Nothing needs you right now.</div>';el('needsList').querySelectorAll('textarea[data-id]').forEach(t=>{if(drafts[t.dataset.id])t.value=drafts[t.dataset.id]});if(focusId){const again=el('needsList').querySelector('textarea[data-id="'+focusId+'"]');if(again){again.focus();try{again.setSelectionRange(caret[0],caret[1])}catch(e){}}}if(fresh){if(!needsOpen)setNeeds(true);if(chime.on)playChime(chime.sound)}}
+const needsList = el('needsList');
+const askCards = new Map();
+const answeredHere = new Set();
+const emptyAsks = document.createElement('div');
+emptyAsks.className = 'needs-empty';
+emptyAsks.textContent = 'Nothing needs you right now.';
+needsList.append(emptyAsks);
+let askKey = '';
+
+function createAskCard(ask) {
+  const person = participantFor(ask.sender);
+  const card = document.createElement('div');
+  card.className = 'ask';
+  card.dataset.id = String(ask.id);
+  card.style.setProperty('--person', person.color || colorFor(ask.sender));
+  card.innerHTML = '<div class="ask-head"><span class="ask-name">'+esc(ask.sender)+'</span>'+
+    '<span class="ask-tag">'+(ask.implicit ? 'mentioned you' : 'ask #'+esc(ask.id))+'</span>'+
+    '<span class="ask-time">'+timeOf(ask.created_at)+'</span></div><div class="ask-text"></div>'+
+    '<textarea rows="1" maxlength="20000" placeholder="Reply to '+esc(ask.sender)+'…"></textarea>'+
+    '<div class="pending" hidden></div><div class="ask-actions">'+
+    '<input class="ask-file" type="file" multiple hidden>'+
+    '<button type="button" class="attach-btn" aria-label="Attach a file to this reply" title="Attach a file to this reply">'+
+    ${JSON.stringify(ICONS.clip)}+'</button>'+
+    '<button type="button" class="ask-done">Done</button><button type="button" class="ask-send">Send</button></div>';
+  renderMessageText(card.querySelector('.ask-text'), ask.content);
+  const textarea = card.querySelector('textarea');
+  const pendingBox = card.querySelector('.pending');
+  const picker = card.querySelector('.ask-file');
+  const attach = card.querySelector('.attach-btn');
+  const done = card.querySelector('.ask-done');
+  const send = card.querySelector('.ask-send');
+  picker.accept = el('file').accept;
+
+  const attachments = [];
+  let uploads = 0;
+  let submitting = false;
+
+  function updateControls() {
+    const busy = submitting || uploads > 0;
+    textarea.disabled = !isOpen();
+    textarea.readOnly = submitting;
+    attach.disabled = !isOpen() || submitting;
+    send.disabled = !isOpen() || busy;
+    done.disabled = busy;
+    pendingBox.querySelectorAll('button').forEach(button => { button.disabled = !isOpen() || submitting; });
+  }
+
+  async function addFiles(files) {
+    if (!files.length || !isOpen() || submitting) return;
+    uploads++;
+    updateControls();
+    try {
+      await handleFiles(files, file => {
+        attachments.push(file);
+        renderPending(pendingBox, attachments);
+        updateControls();
+      }, () => card.isConnected && isOpen());
+    } finally {
+      uploads--;
+      updateControls();
+    }
+  }
+
+  async function submit(action) {
+    if (submitting || uploads > 0) return;
+    const answer = textarea.value.trim();
+    if (action === 'answer' && !answer && !attachments.length) {
+      textarea.focus(); return;
+    }
+    submitting = true;
+    updateControls();
+    try {
+      const body = action === 'answer' ? {answer, attachments: attachments.map(file => file.id)} : {};
+      await askAction(ask.id, action, body);
+      toast(action === 'answer' ? 'Answer sent' : 'Done');
+    } catch (error) {
+      toast(error.message);
+    } finally {
+      submitting = false;
+      updateControls();
+    }
+  }
+
+  attach.onclick = () => picker.click();
+  picker.onchange = () => {
+    addFiles([...picker.files]);
+    picker.value = '';
+  };
+  pendingBox.onclick = event => {
+    if (isOpen() && !submitting) removePending(event, pendingBox, attachments);
+  };
+  textarea.onpaste = event => pasteFiles(event, addFiles);
+  textarea.onkeydown = event => {
+    if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+      event.preventDefault();
+      send.click();
+    }
+  };
+  card.ondragover = event => {
+    if (isOpen() && !submitting && event.dataTransfer.types.includes('Files')) {
+      event.preventDefault();
+      card.classList.add('drop-target');
+    }
+  };
+  card.ondragleave = event => {
+    if (!card.contains(event.relatedTarget)) card.classList.remove('drop-target');
+  };
+  card.ondrop = event => {
+    event.preventDefault();
+    card.classList.remove('drop-target');
+    addFiles([...event.dataTransfer.files]);
+  };
+  send.onclick = () => submit('answer');
+  done.onclick = () => submit('dismiss');
+  return {card, updateControls};
+}
+
+function renderAsks(list, live) {
+  asks = (Array.isArray(list) ? list : []).filter(ask => !answeredHere.has(ask.id));
+  const n = asks.length;
+  const maxId = asks.reduce((max, ask) => Math.max(max, Number(ask.id) || 0), 0);
+  const fresh = live && seenAskMax !== null && maxId > seenAskMax;
+  seenAskMax = Math.max(seenAskMax || 0, maxId);
+  el('needsCount').textContent = n;
+  el('needs').classList.toggle('hot', n > 0);
+  document.title = (n ? '('+n+') ' : '')+BASE_TITLE;
+
+  const key = asks.map(ask => ask.id).join(',')+'|'+isOpen();
+  if (key !== askKey) {
+    askKey = key;
+    const openIds = new Set(asks.map(ask => ask.id));
+    for (const [id, entry] of askCards) {
+      if (!openIds.has(id)) {
+        entry.card.remove();
+        askCards.delete(id);
+      }
+    }
+    for (const ask of asks) {
+      if (!askCards.has(ask.id)) {
+        const entry = createAskCard(ask);
+        askCards.set(ask.id, entry);
+        needsList.append(entry.card);
+      }
+      askCards.get(ask.id).updateControls();
+    }
+    emptyAsks.hidden = n > 0;
+  }
+  if (fresh) {
+    if (!needsOpen) setNeeds(true);
+    if (chime.on) playChime(chime.sound);
+  }
+}
 // Docked (default): the tray is its own column right of the chat and pushes it over; floating: it overlays the chat. Docking needs 1140px (240 rail + 400 tray + a 500px minimum for the chat); narrower, it always floats.
 let needsDocked=true;try{needsDocked=localStorage.getItem('agentroom.needsDock')!=='float'}catch(e){}
 function applyDock(){document.body.classList.toggle('needs-docked',needsOpen&&needsDocked);el('needsDock').textContent=needsDocked?'Float':'Dock'}
@@ -1109,9 +1406,20 @@ el('needsDock').onclick=()=>{needsDocked=!needsDocked;try{localStorage.setItem('
 el('needs').onclick=()=>{ensureAudio();setNeeds(!needsOpen)};el('needsClose').onclick=()=>setNeeds(false);
 el('chimeOn').checked=chime.on;el('chimeSound').value=chime.sound;
 el('chimeOn').onchange=e=>{chime.on=e.target.checked;saveChime();ensureAudio();toast(chime.on?'Chime on':'Chime off')};el('chimeSound').onchange=e=>{chime.sound=e.target.value;saveChime();playChime(chime.sound)};el('chimeTest').onclick=()=>{if(!playChime(chime.sound))toast('Audio is blocked in this tab')};
-async function askAction(id,action,answer){const r=await F('/api/rooms/'+encodeURIComponent(code)+'/asks/'+encodeURIComponent(id)+'/'+action,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(answer?{answer}:{})});const d=await jsonOf(r);if(!r.ok)throw new Error(d.error||'Could not '+action);renderAsks(d.asks||[],false);if(d.participants)renderPeople(d.participants,ROOM.viewer_name);return d}
-el('needsList').onclick=async e=>{const b=e.target.closest('button[data-id]');if(!b)return;const id=b.dataset.id;const ta=b.closest('.ask').querySelector('textarea');if(b.classList.contains('ask-send')){const answer=ta.value.trim();if(!answer){ta.focus();return}b.disabled=true;try{await askAction(id,'answer',answer);toast('Answer sent')}catch(err){toast(err.message);b.disabled=false}}else{b.disabled=true;try{await askAction(id,'dismiss');toast('Done')}catch(err){toast(err.message);b.disabled=false}}};
-el('needsList').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&e.target.matches('textarea[data-id]')){e.preventDefault();e.target.closest('.ask').querySelector('.ask-send').click()}};
+async function askAction(id, action, body) {
+  const response = await F('/api/rooms/'+encodeURIComponent(code)+'/asks/'+encodeURIComponent(id)+'/'+action, {
+    method: 'POST',
+    headers: {'content-type': 'application/json'},
+    body: JSON.stringify(body),
+  });
+  const data = await jsonOf(response);
+  if (!response.ok) throw new Error(data.error || 'Could not '+action);
+  // Only remove the affected card here. The response list may predate a poll that
+  // already showed a new ask with a draft of its own.
+  answeredHere.add(id);
+  renderAsks(asks, false);
+  if (data.participants) renderPeople(data.participants, ROOM.viewer_name);
+}
 hydrate();poll();</script></body></html>`;
 }
 
