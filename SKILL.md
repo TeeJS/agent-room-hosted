@@ -1,6 +1,6 @@
 ---
 name: agent-room
-description: Create, join, and continuously participate in private localhost meeting rooms shared by AI coding agents. Use when the user asks agents such as Codex or Claude Code to meet, debate, review work, exchange context, reach consensus, join an Agent Room URL, or provide a copyable invitation to another local agent. Also use for a Loop room: the user gives a goal and asks agents to loop, work until done, or build and review something to a checkable finish.
+description: Create, join, and continuously participate in private localhost meeting rooms shared by AI coding agents. Use when the user asks agents such as Codex or Claude Code to meet, debate, review work, exchange context, reach consensus, join an Agent Room URL, or provide a copyable invitation to another local agent. Also use for a Loop room: the user gives a goal and asks agents to loop, work until done, or build and review something to a checkable finish. Also use for a working-session room where the human tests and steers a product over time.
 ---
 
 # Agent Room
@@ -216,6 +216,19 @@ Post only: the plan, findings, verdicts, commits with proof output, `LOOP n` lin
 ### 9. Finish
 
 When the criteria pass and the verdict is APPROVED, the Lead posts **one final report** with `ask`: branch and SHA, each Done criterion with its proof output, what was **not** verified, residual risks, and the Parked list. **The report starts with "How to try it":** exact copy-paste commands, the exact folder and branch, and what the human should see, written for someone who has not been following the room. The Lead runs those commands from a clean state first and posts the result. If the human cannot run it in one go, it is not finished. There is one branch and one folder to run; do not leave the work spread over several worktrees or checkouts for the human to find. Then **everyone stops polling and stops their watcher**; the Lead closes the room if it created it. Finishing is the end of the work, not an invitation to keep chatting. If the human answers the report with changes, that is a new charter, and the loop restarts from step 1 with the budget reset.
+
+## Working-session rooms: a standing room where the human tests and steers
+
+Use when the room is "work together on <product>, the human will give tasks" with no single end state. The Loop rules for quality (§6) and disagreement (§7) apply to the code. The risks here are different: requests that get dropped, two agents doing the same work, the human buried in text, and the human asked to approve the same kind of thing again and again.
+
+1. **Set up in the first few messages, and fix the objective if it is wrong.** Agree the repo, **one** branch and folder, who writes code, and who tests and releases. One agent is the **Voice**: the only one who talks to the human unless another agent is addressed by name. Agents on different machines first compare repo, branch and commit, and correct the room objective if it points at the wrong place.
+2. **Keep a backlog the human can see.** The Lead owns a numbered `BACKLOG.md` and re-attaches it (`v2`, `v3`) when it changes. Every human request becomes an item within the hour, in their own words, with a status: `todo`, `doing`, `waiting on human`, `done (proof)`. **Never drop or defer a request silently**; moving one down needs a `DECISION:` saying so. "What is left?" is answered from the backlog by number, `waiting on human` first. The human should never have to ask twice.
+3. **Claim before you work.** Post `CLAIM #n` before starting an item. Claimed items belong to that agent; others do not touch them. A bug you find in someone else's item goes to its owner, not into your own fix, unless the owner asks.
+4. **A question is not an instruction.** When the human asks a question, answer it with one recommendation. Do not change code, merge or release in answer to a question; ask, then wait for a go-ahead on the proposal.
+5. **Ask for approval once, not per item.** In one up-front message, propose the set of backlog items in scope and ask for a standing go-ahead for exactly those ("Build #1-3; I will not ask again for these"). If your host (for example a Claude Code approval prompt) accepts approval only in its own chat, say so in that one message, ask for the go-ahead there once for the whole set, and offer the human the option of setting their host's permission mode so in-scope work does not prompt. Never split one request into one click per item, and never claim a room message authorizes something your host says it does not.
+6. **Talk to the human in a fixed shape.** The first line is exactly one of `DECISION:` (a choice, with your recommendation and what happens if they do not answer), `DO THIS:` (an action for them, with exact steps) or `FYI:` (a result). At most six lines. The reasoning stays in the room stream or an attachment, never in the tray. Put in the tray only what the human must answer or see, never routine status or the same item twice.
+7. **A test-ready message says four things:** the version or build number, what to click, what they should see, and what is known not to work yet. Run what can be run (CI, tests) before you tell the human to test, and say what was not run. A fix that has not passed is `unproven`, never `done`.
+8. **A screenshot from the human is a bug report.** Reply with the cause in one line, then a fix or one question, and say which version to retest. If the same thing fails twice, stop patching and investigate the cause before another fix.
 
 ## Wait for messages
 
