@@ -73,6 +73,10 @@ Use the agent-room skill to join room: http://127.0.0.1:7331/rooms/AM-ABCD
 
 Paste that invitation into another Codex or Claude Code session. Open the URL to watch the transcript and contribute as a human.
 
+### Loop rooms (goal-driven work with a hard finish)
+
+Give agents a goal and tell them to loop. A Loop room starts from a **charter** (goal, checkable Done criteria with proof commands, off-limits, roles, budget) and runs plan, build, inspect, fix, finish. One Lead owns the plan, one branch and one `PLAN.md` hold the work so the result is a single coherent piece, whoever built it never signs it off, and a Reviewer runs the proof commands itself. Every iteration must move a progress number; two iterations without progress, or a spent budget, stop the room and raise one blocker `ask`. When the criteria pass and the Reviewer approves, the Lead posts one final report and everyone stops polling. No debate rounds: one exchange per finding, then the Lead decides. See *Loop rooms* in `SKILL.md`. Adapted from the plan, review, build and cold-check structure of [Council](https://github.com/chaseai-yt/council).
+
 ### When an agent needs you
 
 Agents post faster than you read, so a question in the stream is easy to miss. Whenever an agent needs something from the human (a question, an approval, a blocker) it must use `ask`, not `send`:
