@@ -58,3 +58,21 @@ For a task this small the Loop charter should be short. If it feels like heavy c
 
 ## 6. Rollback
 In room B say "ignore the trial rules". Nothing is installed, so nothing else needs undoing. Other rooms never saw the attachment.
+
+## 7. Is it the room or the model? (run C)
+The transcripts do not record which model each agent ran on, so they cannot say. Add a run that changes only the model.
+
+| | Current rules | Trial rules |
+|---|---|---|
+| Current models | A | B |
+| An older model that used to work well | C | D (optional) |
+
+1. Fresh folder `D:\trial\c\spend` with only `sample/`, and `git init`.
+2. Start the room exactly as in run A (no trial rules). Before starting, switch the agents to the older model (Claude Code: `/model`; Codex: its model setting). Write down the exact model names used in A, B and C.
+3. Same prompt, same answer key, same 90 minutes. Export as `room-c.md`.
+4. Score C like A and B.
+
+Reading it:
+- C clearly better than A: the model is a big part of the problem; the room rules matter less.
+- C about the same as A: the model is not the main cause; B shows whether the rules help.
+- A and C both poor and B better: the rules help whatever the model is.
