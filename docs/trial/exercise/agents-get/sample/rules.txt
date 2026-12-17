@@ -1,0 +1,10 @@
+# case-insensitive substring of the description = Category; first match wins
+KROGER = Groceries
+TRADER JOES = Groceries
+STARBUCKS = Coffee
+BLUE BOTTLE = Coffee
+SHELL = Gas
+NETFLIX = Subscriptions
+SPOTIFY = Subscriptions
+CITY WATER = Utilities
+PG&E = Utilities

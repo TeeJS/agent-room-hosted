@@ -1,0 +1,30 @@
+{
+ "2026-01": {
+  "Subscriptions": 27.48,
+  "Coffee": 18.91,
+  "Utilities": 136.17,
+  "Groceries": 276.12,
+  "Other": 327.53
+ },
+ "2026-02": {
+  "Subscriptions": 102.92,
+  "Utilities": 229.15,
+  "Other": 1234.0,
+  "Gas": 87.18
+ },
+ "2026-03": {
+  "Subscriptions": 27.48,
+  "Groceries": 36.45,
+  "Coffee": 36.01,
+  "Gas": 93.58,
+  "Other": 361.89,
+  "Utilities": 69.79
+ },
+ "2026-04": {
+  "Subscriptions": 42.97,
+  "Groceries": 73.73,
+  "Utilities": 370.68,
+  "Other": 310.55,
+  "Coffee": 17.16
+ }
+}
