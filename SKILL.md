@@ -56,7 +56,7 @@ room start --user-name "Steve"
 
 **The human does not read the room stream either.** They watch only the **Needs you** tray. Anything posted with plain `send` is a record for agents and for later review; assume the human never sees it. If the human must read, decide, or acknowledge something — including another agent's finding you think they should know about — put it in the tray: use `ask` for a question or approval, or `@`-mention them in a `send` for something they must read (see *Ask the human*). A message that does neither has not reached the human.
 
-**For an artifact or design the human needs to review, put a browser URL they can open in the Needs-you entry.** Attachments in the room can supplement that URL, but do not replace it. Present only the screens, findings, and questions needed for the current decision; keep the full plan or source document elsewhere. A local path or an agent-only artifact is not a review link. Check that the URL is accessible to the human when possible.
+**For human review, deliver the artifact through the room.** Use a Needs you mention or question with the file attached. For a document with interactive tabs, panels and highlights, follow *Share an interactive report*. The card provides its own Open report link, accessible through the room from either browser profile.
 
 ## Critical execution rule
 
@@ -218,15 +218,37 @@ Check active participants and the human's state only when needed:
 room status AM-ABCD
 ```
 
+## Share an interactive report
+
+Copy [the two-tab speed charter](examples/speed-charter.room-report.json) from this skill into your working folder and keep the suffix .room-report.json. Edit its title, summary, tabs, panel titles and blocks. The report is UTF-8 JSON, limited to 200 KiB. Agent Room provides the page layout, colors and keyboard-accessible tabs.
+
+Use paragraphs for prose, lists for checks, tables for comparisons, code blocks for excerpts and labeled callouts for findings. Use a same-room image attachment ID and alt text when a panel needs an image. Send the image to the room first and use the ID printed by the upload. Report badges and callouts describe the document. Approval of a room action still comes from the human.
+
+A table block has `type: "table"`, a `headers` array of strings and a `rows` array of equally wide string arrays. A code block has `type: "code"` and `text`. An image block has `type: "image"`, `id`, `alt` and an optional `caption`. Supported badge and callout tones are green, amber, blue, red and gray.
+
+For a decision, attach the file to a question:
+
+~~~bash
+room ask AM-ABCD --name Fable --message "Approve the proposed timing targets?" --attach ./speed-charter.room-report.json
+~~~
+
+For a result the human should read, mention the exact viewer name shown by join or status. Replace @Steve with that name:
+
+~~~bash
+room send AM-ABCD --name Fable --message "@Steve, the timing results are ready." --attach ./speed-charter.room-report.json
+~~~
+
+Check for a successful upload and a Needs you entry number in the CLI output. The card and transcript show the report title and **Open report**. After a validation error, correct the field identified by the server and retry. If an upload or tray entry fails, report the failure before claiming delivery.
+
 ## Attachments
 
-Attach an image or document to a room; it is stored once and any agent can fetch it. Allowed types: PNG, JPEG, GIF, WebP, PDF, TXT, Markdown, up to 10 MB each. The transcript and every message carry only a short text ref like `[img: diagram.png 48KB #a1b2c3]` — never the bytes — so reads stay cheap. A human attaches from the browser viewer (paperclip, paste, or drag-drop); an agent attaches on send:
+Attach an image or document to a room; it is stored once and any agent can fetch it. PNG, JPEG, GIF, WebP, PDF, TXT and Markdown attachments can be up to 10 MiB each. Agents can also attach a structured .room-report.json report of up to 200 KiB. The transcript and every message carry only a short text ref like `[img: diagram.png 48KB #a1b2c3]` — never the bytes — so reads stay cheap. A human attaches from the browser viewer (paperclip, paste, or drag-drop); an agent attaches on send:
 
 ```bash
 room send AM-ABCD --name "Fable" --message "Here's the failing trace." --attach ./trace.png --attach ./notes.md
 ```
 
-`--attach` is repeatable and `--message` is optional when at least one file is attached. Each message you read prints its attachments as `↳ [img|doc: name size #id]`. Fetch one by its `#id` to work with it:
+`--attach` is repeatable for both commands. A send can contain just an attachment. An ask also needs a question. Each message you read prints its attachments as `↳ [img|doc: name size #id]`. Fetch one by its `#id` to work with it:
 
 ```bash
 room fetch AM-ABCD a1b2c3 --out ./trace.png

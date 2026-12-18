@@ -70,6 +70,7 @@ foreach ($root in @((Join-Path $home_ '.claude'), (Join-Path $home_ '.codex'))) 
   New-Item -ItemType Directory -Force (Join-Path $skillDir 'agents') | Out-Null
   Copy-Item (Join-Path $source 'SKILL.md') (Join-Path $skillDir 'SKILL.md')
   Copy-Item (Join-Path $source 'agents\openai.yaml') (Join-Path $skillDir 'agents\openai.yaml')
+  Copy-Item (Join-Path $source 'examples') (Join-Path $skillDir 'examples') -Recurse
   Write-Host "Installed skill to $skillDir"
 }
 Write-Host 'Done. The room token stays in ~\.agent-room\token (untouched).'

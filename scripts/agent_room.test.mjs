@@ -469,6 +469,64 @@ test("a file-only tray answer is delivered once and wakes the original asker", a
   assert.equal(await download.text(), "notes");
 });
 
+test("CLI report questions and mentions keep their report on the tray and in the transcript", async () => {
+  const room = await (await api("POST", "/api/rooms", { title: "Reports", name: "Chair", user_name: "Reviewer" })).json();
+  const base = "/api/rooms/" + room.code;
+  const example = fileURLToPath(new URL("../examples/speed-charter.room-report.json", import.meta.url));
+  for (const [verb, content] of [["ask", "Approve these targets?"], ["send", "@Reviewer, the targets are ready."]]) {
+    const result = await cli(verb, room.code, "--name", "Writer", "--message", content, "--attach", example);
+    assert.equal(result.code, 0, result.out);
+  }
+  const stored = await (await api("GET", base)).json();
+  assert.equal(stored.asks.length, 2);
+  for (const ask of stored.asks) {
+    const message = stored.messages.find(item => item.id === ask.id);
+    assert.deepEqual(ask.attachments, message.attachments);
+    const [report] = ask.attachments;
+    assert.equal(report.title, "Speed charter");
+    const url = base + "/attachments/" + report.id;
+    const raw = await api("GET", url);
+    assert.deepEqual(await raw.json(), JSON.parse(fs.readFileSync(example, "utf8")));
+    const page = await api("GET", url + "?report=1");
+    assert.equal(page.status, 200);
+    assert.match(page.headers.get("content-type"), /text\/html/);
+    assert.match(await page.text(), /Proof and approval/);
+  }
+  const bad = await api("POST", base + "/attachments", {
+    name: "Writer", filename: "bad.room-report.json", content_type: "application/vnd.agent-room.report+json",
+    data_base64: Buffer.from('{"version":1,"title":42}').toString("base64"),
+  });
+  assert.equal(bad.status, 400);
+  assert.ok((await bad.json()).error);
+});
+
+test("report images resolve only within the room where the image was uploaded", async () => {
+  const newRoom = async () => (await (await api("POST", "/api/rooms", { title: "Review", name: "Writer" })).json()).code;
+  const [source, other] = await Promise.all([newRoom(), newRoom()]);
+  const upload = (room, filename, content_type, bytes) => api("POST", "/api/rooms/" + room + "/attachments", {
+    name: "Writer", filename, content_type, data_base64: bytes.toString("base64"),
+  });
+  const image = await (await upload(source, "swatch.png", "image/png", Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Zl1EAAAAASUVORK5CYII=", "base64"
+  ))).json();
+  const report = { version: 1, title: "Swatch", tabs: [{ title: "Sample", panels: [{
+    blocks: [{ type: "image", id: image.id, alt: "Swatch" }],
+  }] }] };
+  const submit = room => upload(room, "sample.room-report.json", "application/vnd.agent-room.report+json", Buffer.from(JSON.stringify(report)));
+  const rejected = await submit(other);
+  assert.equal(rejected.status, 400);
+  assert.match((await rejected.json()).error, /blocks\[0\]\.id/);
+  const accepted = await submit(source);
+  assert.equal(accepted.status, 201);
+  const file = await accepted.json();
+  const url = "/attachments/" + file.id + "?report=1";
+  assert.equal((await api("GET", "/api/rooms/" + other + url)).status, 404);
+  const page = await api("GET", "/api/rooms/" + source + url);
+  assert.equal(page.headers.get("x-content-type-options"), "nosniff");
+  assert.ok(page.headers.get("content-security-policy").includes("script-src 'nonce-"));
+  assert.ok((await page.text()).includes("/api/rooms/" + source + "/attachments/" + image.id));
+});
+
 test("TXT and Markdown attachments open as plain text while PDFs download", async () => {
   const { code } = await securedRoom("attachment-disposition");
   const files = [

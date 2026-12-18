@@ -22,6 +22,7 @@ on:
   pull_request:
     paths:
       - scripts/agent_room.mjs
+      - scripts/room_report.mjs
       - .github/workflows/exe.yml
   workflow_dispatch:
     inputs:
