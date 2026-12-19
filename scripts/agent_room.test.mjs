@@ -140,7 +140,7 @@ const status = async (code) => (await api("GET", `/api/rooms/${code}/status`)).j
 function cli(...args) {
   return new Promise((resolve) => {
     execFile(process.execPath, [SCRIPT, ...args], {
-      env: { ...process.env, AGENT_ROOM_HOME: home, AGENT_ROOM_REMOTE_URL: BASE, AGENT_ROOM_PORT: String(PORT), AGENT_ROOM_TOKEN_FILE: path.join(home, "no-token") },
+      env: { ...process.env, CODEX_HOME:path.join(home,"codex"), CLAUDE_HOME:path.join(home,"claude"), AGENT_ROOM_HOME: home, AGENT_ROOM_REMOTE_URL: BASE, AGENT_ROOM_PORT: String(PORT), AGENT_ROOM_TOKEN_FILE: path.join(home, "no-token") },
     }, (error, stdout, stderr) => resolve({ code: error ? error.code : 0, out: stdout + stderr }));
   });
 }
@@ -704,4 +704,31 @@ test("without a viewer secret nothing is gated, and health reports which mode th
   assert.equal(r.status, 201, "the local, no-secret server keeps its original behaviour");
   assert.equal((await (await api("GET", "/api/health")).json()).viewer_lane_enforced, false);
   assert.equal((await (await sapi("GET", "/api/health")).json()).viewer_lane_enforced, true);
+});
+
+test("published skill updates both agent libraries and clears the join notice", async () => {
+  const manifest = await (await api("GET", "/api/skill/manifest")).json();
+  const example = "skill/diagrams/examples/decision-review.html";
+  assert.ok(manifest.files.some(file => file.path === example));
+  const installs = ["codex", "claude"].map(name => path.join(home, name, "skills", "agent-room"));
+  for (const dir of installs) {
+    fs.mkdirSync(dir, {recursive:true});
+    fs.writeFileSync(path.join(dir, "SKILL.md"), "previous skill");
+  }
+  const room = await (await api("POST", "/api/rooms", {title:"skill update", name:"Chair"})).json();
+  const join = await cli("join", room.code, "--name", "Author");
+  assert.equal(join.code, 0, join.out);
+  assert.match(join.out, /room update-skill/);
+  const result = await cli("update-skill");
+  assert.equal(result.code, 0, result.out);
+  const repo = path.dirname(path.dirname(SCRIPT));
+  for (const dir of installs) {
+    assert.equal(fs.readFileSync(path.join(dir, ".skill-version"), "utf8").trim(), manifest.version);
+    for (const rel of ["SKILL.md", example]) {
+      assert.deepEqual(fs.readFileSync(path.join(dir, rel)), fs.readFileSync(path.join(repo, rel)));
+    }
+  }
+  const current = await cli("status", room.code, "--name", "Author");
+  assert.equal(current.code, 0, current.out);
+  assert.doesNotMatch(current.out, /out of date/i);
 });

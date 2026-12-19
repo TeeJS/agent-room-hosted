@@ -85,7 +85,18 @@ const SCRIPT_PATH = fileURLToPath(import.meta.url);
 // script lives in a virtual filesystem ("/$bunfs/..." or "B:\~BUN\...") and process.execPath
 // is the executable itself, so a re-launch passes just the subcommand, never a script path.
 const IS_COMPILED = /(^|[\\/])(\$bunfs|~BUN)([\\/]|$)/.test(SCRIPT_PATH);
-const VERSION = "0.14.0";
+const VERSION = "0.15.0";
+const MIN_SKILL_CLIENT = "0.15.0";
+const SKILL_SOURCE = process.env.AGENT_ROOM_SKILL_SOURCE || path.resolve(path.dirname(SCRIPT_PATH), "..");
+let publishedManifest;
+let publishedSkillVersion;
+function sourceSkillVersion() {
+  if (publishedSkillVersion === undefined) {
+    try { publishedSkillVersion = fs.readFileSync(path.join(SKILL_SOURCE, ".skill-version"), "utf8").trim(); }
+    catch (error) { if (error.code !== "ENOENT") throw error; publishedSkillVersion = null; }
+  }
+  return publishedSkillVersion;
+}
 const waiters = new Map();
 // ---- Viewer lane ----------------------------------------------------------------
 // The app has no login, so by itself it cannot tell the human's browser from an agent:
@@ -418,7 +429,7 @@ function publicRoom(room) {
   const { next_message_id, ...visible } = room;
   visible.participants = room.participants.map(({ last_read_id, ...participant }) => participant);
   visible.asks = openAsks(room); // the tray only ever needs open items; history stays in the transcript
-  return { ...visible, ...viewerPresence(room), invitation: invitation(room) };
+  return { ...visible, ...skillVersions(), ...viewerPresence(room), invitation: invitation(room) };
 }
 
 function invitation(room) {
@@ -488,10 +499,31 @@ function waitForChange(code, seconds) {
   });
 }
 
+function skillVersions() {
+  return { skill_version: sourceSkillVersion(), minimum_skill_client: MIN_SKILL_CLIENT };
+}
+
+async function serveSkill(response, pathname) {
+  if (!sourceSkillVersion()) { json(response, 503, {error:"Skill source is not installed on this server"}); return; }
+  const { buildManifest } = await import("./skill_update.mjs");
+  publishedManifest ??= buildManifest(SKILL_SOURCE, sourceSkillVersion());
+  if (pathname === "/api/skill/manifest") {
+    json(response, 200, {...publishedManifest, minimum_skill_client:MIN_SKILL_CLIENT});
+    return;
+  }
+  const file = publishedManifest.files.find(entry => pathname === "/api/skill/files/" + entry.path.split("/").map(encodeURIComponent).join("/"));
+  if (!file) { json(response, 404, {error:"Unknown skill file"}); return; }
+  const bytes = fs.readFileSync(path.join(SKILL_SOURCE, file.path));
+  json(response, 200, {data:bytes.toString("base64")});
+}
+
 async function route(request, response) {
   const url = new URL(request.url, PUBLIC_URL);
   const parts = url.pathname.split("/").filter(Boolean);
 
+  if (request.method === "GET" && url.pathname.startsWith("/api/skill/")) {
+    await serveSkill(response, url.pathname); return;
+  }
   if (request.method === "GET" && url.pathname === "/api/health") {
     json(response, 200, { ok: true, version: VERSION, url: PUBLIC_URL, viewer_lane_enforced: Boolean(VIEWER_SECRET) }); return;
   }
@@ -576,6 +608,7 @@ async function route(request, response) {
       status: room.status,
       active_agents: room.participants.filter((person) => person.role === "agent").length,
       addressed_only: room.addressed_only,
+      ...skillVersions(),
       participants: room.participants.map(({ last_read_id, ...person }) => person),
       ...viewerPresence(room),
       asks: openAsks(room),
@@ -1600,6 +1633,7 @@ async function api(method, endpoint, body, timeout = 35000) {
   try {
     const response = await fetch(REMOTE_URL + endpoint, {
       method, signal: controller.signal,
+      ...(endpoint.startsWith("/api/skill/") ? {redirect:"error"} : {}),
       headers,
       body: body ? JSON.stringify(body) : undefined,
     });
@@ -1755,11 +1789,77 @@ async function uploadFiles(roomCode, name, attach) {
   return attachments;
 }
 
+function installedSkillDirs() {
+  const roots = [process.env.CODEX_HOME || path.join(os.homedir(), ".codex"),
+                 process.env.CLAUDE_HOME || path.join(os.homedir(), ".claude")];
+  const dirs = new Map();
+  for (const root of roots) {
+    const location = path.join(root, "skills", "agent-room");
+    if (fs.existsSync(path.join(location, "SKILL.md"))) {
+      const dir = fs.realpathSync(location);
+      if (!dirs.has(dir)) dirs.set(dir, {dir, backupsDir:path.join(root, "skills-backups")});
+    }
+  }
+  return [...dirs.values()];
+}
+
+async function printSkillNotice(room) {
+  if (!room.skill_version) return;
+  const dirs = installedSkillDirs();
+  if (!dirs.length) return;
+  const { readInstalledVersion, skillVersionOk, versionNotice } = await import("./skill_update.mjs");
+  if (!skillVersionOk(VERSION, room.minimum_skill_client)) {
+    console.log("Update the Agent Room client using the installer or signed release before running room update-skill.");
+    return;
+  }
+  for (const {dir} of dirs) {
+    const notice = versionNotice({installed:readInstalledVersion(dir), required:room.skill_version, command:"room update-skill"});
+    if (notice) console.log(dir + ": " + notice);
+  }
+}
+
+async function updateInstalledSkills() {
+  const endpoint = new URL(REMOTE_URL);
+  if (endpoint.protocol !== "https:" && !(endpoint.protocol === "http:" &&
+      ["127.0.0.1", "localhost", "[::1]"].includes(endpoint.hostname))) {
+    throw new Error("Skill updates require HTTPS or a loopback server");
+  }
+  const dirs = installedSkillDirs();
+  if (!dirs.length) throw new Error("No installed skill found. Run the Agent Room installer first.");
+  const { validateManifest, applyUpdate, readInstalledVersion, skillVersionOk } = await import("./skill_update.mjs");
+  const manifest = await api("GET", "/api/skill/manifest");
+  const valid = validateManifest(manifest);
+  if (!valid.ok) throw new Error(valid.error);
+  if (manifest.minimum_skill_client && !skillVersionOk(VERSION, manifest.minimum_skill_client)) {
+    throw new Error("Update the Agent Room client using the installer or signed release first.");
+  }
+  const cache = new Map();
+  async function readFile(name) {
+    if (!cache.has(name)) {
+      const payload = await api("GET", "/api/skill/files/" + name.split("/").map(encodeURIComponent).join("/"));
+      if (typeof payload.data !== "string") throw new Error("Missing skill file: " + name);
+      cache.set(name, Buffer.from(payload.data, "base64"));
+    }
+    return cache.get(name);
+  }
+  for (const {dir, backupsDir} of dirs) {
+    const installed = readInstalledVersion(dir);
+    if (installed && installed !== manifest.version && skillVersionOk(installed, manifest.version)) {
+      throw new Error("Installed skill is newer than the server at " + dir);
+    }
+    const result = await applyUpdate({skillDir:dir, backupsDir, manifest, readFile});
+    console.log(result.changed
+      ? "Updated Agent Room skill " + manifest.version + " at " + dir + ". Backup: " + result.backup
+      : "Agent Room skill " + manifest.version + " is already up to date at " + dir);
+  }
+}
+
 async function main() {
   const command = process.argv[2];
   const args = argsOf(process.argv.slice(3));
-  if (!command) { console.log("Usage: agent_room.mjs <start|stop|create|invite|join|send|ask|fetch|listen|status|leave|transcript|export|close|open|version>"); return; }
+  if (!command) { console.log("Usage: agent_room.mjs <start|stop|create|invite|join|send|ask|fetch|listen|status|leave|transcript|export|close|open|update-skill|version>"); return; }
   if (command === "version" || command === "--version") { console.log(`Agent Room ${VERSION}${IS_COMPILED ? " (compiled)" : ""}`); return; }
+  if (command === "update-skill") { await updateInstalledSkills(); return; }
   if (command === "serve") { startServer(); return; }
   if (args["user-name"]) {
     const userName = String(args["user-name"]).trim().slice(0, 80);
@@ -1788,6 +1888,7 @@ async function main() {
   if (command === "invite") { console.log((await api("GET", `/api/rooms/${roomCode}`)).invitation); return; }
   if (command === "join") {
     const room = await api("POST", `/api/rooms/${roomCode}/join`, { name: required(args, "name") });
+    await printSkillNotice(room);
     console.log(`Joined ${room.code}: ${room.title}\nObjective: ${room.objective}\nStatus: ${room.status} | Response mode: ${room.addressed_only ? "only when addressed" : "normal"} | Viewer URL: ${room.viewer_url}\nHuman: ${viewerLine(room)}\n\nTranscript\n\n${messagesText(room.messages)}`); return;
   }
   if (command === "send") {
@@ -1867,6 +1968,7 @@ async function main() {
   }
   if (command === "status") {
     const result = await api("GET", `/api/rooms/${roomCode}/status`);
+    await printSkillNotice(result);
     console.log(`${result.room} is ${result.status}; ${result.active_agents} agent(s) active; response mode: ${result.addressed_only ? "only when addressed" : "normal"}.\nHuman: ${viewerLine(result)}\n${result.participants.map((person) => `- ${person.name} [${person.role}]`).join("\n") || "No active participants."}${result.asks && result.asks.length ? `\nOpen asks in the tray:\n${asksText(result.asks)}` : ""}`); return;
   }
   if (command === "leave") {
@@ -1897,7 +1999,7 @@ async function main() {
     spawn(opener, openerArgs, { detached: true, stdio: "ignore" }).unref();
     console.log(room.viewer_url); return;
   }
-  console.log("Usage: agent_room.mjs <start|stop|create|invite|join|send|ask|fetch|listen|status|leave|transcript|export|close|open|version>");
+  console.log("Usage: agent_room.mjs <start|stop|create|invite|join|send|ask|fetch|listen|status|leave|transcript|export|close|open|update-skill|version>");
 }
 
 main().catch((error) => { console.error(`Error: ${error.message}`); process.exit(1); });

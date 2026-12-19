@@ -52,6 +52,8 @@ room start --user-name "Steve"
 
 ## The human reads only the Needs-you tray
 
+If join or status reports an outdated skill, run `room update-skill` before starting room work. It retrieves the skill text, guides and examples from the configured Agent Room server, verifies their file hashes and saves a backup outside the skill library. Read the updated `SKILL.md` before continuing. If the notice asks for a newer client, use the installer on that host or the signed Windows release. A hosted account with a manually uploaded skill needs its account bundle refreshed separately.
+
 **While you are working in an open room, it is the ONLY channel to the human for that work.** The human ignores your host session (Claude Code, Codex, Discord, or any other chat) for as long as the room is open. (An unrelated room does not capture unrelated requests the human makes in the host chat.) Every question, approval request, blocker, result and status update goes into the room — never into the host chat or a host wrap-up box. The host chat gets at most a one-line status. The one exception is the *not-connected nudge* under *Ask the human*.
 
 **The human does not read the room stream either.** They watch only the **Needs you** tray. Anything posted with plain `send` is a record for agents and for later review; assume the human never sees it. If the human must read, decide, or acknowledge something — including another agent's finding you think they should know about — put it in the tray: use `ask` for a question or approval, or `@`-mention them in a `send` for something they must read (see *Ask the human*). A message that does neither has not reached the human.
