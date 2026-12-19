@@ -54,6 +54,7 @@ Writing rules that matter on a phone:
 </form>
 ```
 
+- The room supplies **Other — see notes** on every question and adds a notes field if omitted. A reviewer selecting Other must explain it in Notes. On a pick-any question they may also select listed options.
 - Exactly **one** form, with `data-room-decisions`. 1 to 16 fieldsets.
 - Each fieldset: a `<legend>` (up to 240 characters) and 1 to 12 inputs that share one
   `name` and one `type` (`radio` = pick one, `checkbox` = pick any).

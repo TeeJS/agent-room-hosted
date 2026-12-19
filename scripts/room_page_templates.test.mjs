@@ -208,3 +208,25 @@ test("phones: decision-page and example carry a stacked diagram and do not force
     assert.match(narrow, /<title id="dgn-title">/);
   }
 });
+
+test("Other accepts a written answer for single and multiple choices", () => {
+  const source = '<form data-room-decisions><fieldset><legend>When?</legend>' +
+    '<label><input type="radio" name="when" value="today">Today</label>' +
+    '<label><input type="radio" name="when" value="later">Other</label></fieldset>' +
+    '<fieldset><legend>How?</legend><label><input type="checkbox" name="how" value="walk">Walk</label>' +
+    '</fieldset><button type="submit">Review choices</button></form>';
+  const {html, decisions} = validator.readHtmlPage(Buffer.from(source));
+  assert.deepEqual(decisions.questions.map(q => q.options.length), [2, 2]);
+  assert.equal((html.match(/data-room-needs-note/g) || []).length, 2);
+  assert.match(html, /<textarea name="notes"/);
+  const choices = [["later"], ["walk", ":other"]];
+  for (const selected of [choices, [["today"], [":other"]], [["later"], ["walk"]]]) {
+    assert.throws(() => validator.reviewChoices(decisions, selected, "   "), /Add a note/);
+  }
+  assert.deepEqual(validator.reviewChoices(decisions, choices, "Take the train tomorrow.").items, [
+    {question:"When?", answer:"Other"},
+    {question:"How?", answer:"Walk, Other — see notes"},
+    {question:"Notes", answer:"Take the train tomorrow."}
+  ]);
+  assert.equal(validator.reviewChoices(decisions, [["today"], ["walk"]], "").items.length, 2);
+});

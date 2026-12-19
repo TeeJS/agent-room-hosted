@@ -51,6 +51,12 @@ function checkNode(node, depth, state) {
   for (const child of node.childNodes || []) checkNode(child, depth + 1, state);
 }
 
+const otherLabel = "Other — see notes";
+function generatedNode(markup) {
+  const body = all(parse(markup), "body")[0];
+  return body.childNodes[0];
+}
+
 function decisionsOf(doc) {
   const forms = all(doc, "form");
   if (!forms.length) return null;
@@ -82,13 +88,35 @@ function decisionsOf(doc) {
       requireValue(caption && caption.length <= 200, "Give each choice a visible label in " + name);
       return {value, label:caption, exclusive:has(input,"data-room-exclusive")};
     });
+    const authoredOther = options.find(option => /^other(?:\s*[-–—:]\s*see notes)?$/iu.test(option.label));
+    if (authoredOther) {
+      authoredOther.requiresNotes = true;
+      inputs[options.indexOf(authoredOther)].attrs.push({name:"data-room-needs-note", value:""});
+    } else {
+      // The colon is outside the allowed alphabet for authored values, so it cannot collide.
+      const value = ":other";
+      const style = attr(labels[0], "class") || "";
+      const label = generatedNode('<label class="' + escape(style) + '"><input type="' + type +
+        '" name="' + escape(name) + '" value=":other" data-room-needs-note><span>' + otherLabel + '</span></label>');
+      label.parentNode = field;
+      field.childNodes.push(label);
+      choiceCount++;
+      options.push({value, label:otherLabel, requiresNotes:true});
+    }
     return {name, prompt, multiple:type === "checkbox", options};
   });
   requireValue(all(form,"input").length === choiceCount, "Decision inputs must belong to a fieldset");
   const notes = all(form,"textarea");
   requireValue(notes.length <= 1 && (!notes.length || attr(notes[0],"name") === "notes"), "Use one optional notes textarea named notes");
-  requireValue(all(form,"button").some(b => attr(b,"type") === "submit"), "Add a submit button to review choices");
-  return {questions, notes:!!notes.length};
+  const submit = all(form,"button").find(b => attr(b,"type") === "submit");
+  requireValue(submit, "Add a submit button to review choices");
+  if (!notes.length) {
+    const label = generatedNode('<label>Notes <textarea name="notes" rows="3" maxlength="4000"></textarea></label>');
+    label.parentNode = submit.parentNode;
+    const children = label.parentNode.childNodes;
+    children.splice(children.indexOf(submit), 0, label);
+  }
+  return {questions, notes:true};
 }
 
 export function readHtmlPage(bytes) {
@@ -99,7 +127,8 @@ export function readHtmlPage(bytes) {
   const doc = parse(source);
   checkNode(doc, 0, {count:0});
   const title = all(doc,"title").find(n => n.namespaceURI === "http://www.w3.org/1999/xhtml");
-  return {title:title ? textOf(title).trim().slice(0,200) : "", html:serialize(doc), decisions:decisionsOf(doc)};
+  const decisions = decisionsOf(doc);
+  return {title:title ? textOf(title).trim().slice(0,200) : "", html:serialize(doc), decisions};
 }
 
 export function reviewChoices(schema, choices, notes) {
@@ -109,6 +138,7 @@ export function reviewChoices(schema, choices, notes) {
     const selected = choices[i];
     requireValue(Array.isArray(selected) && selected.length && selected.length <= q.options.length && (q.multiple || selected.length === 1) && new Set(selected).size === selected.length, "Choose an answer for " + q.prompt);
     requireValue(selected.length === 1 || !q.options.some(o => o.exclusive && selected.includes(o.value)), "Select the exclusive option on its own for " + q.prompt);
+    requireValue(notes.trim() || !q.options.some(o => o.requiresNotes && selected.includes(o.value)), "Add a note explaining Other for " + q.prompt);
     const labels = selected.map(v => q.options.find(o=>o.value===v)?.label);
     requireValue(labels.every(Boolean), "Unknown choice for " + q.prompt);
     return { question:q.prompt, answer:labels.join(", ") };
@@ -141,7 +171,12 @@ export function framePage(page, nonce) {
       input.setCustomValidity('Choose an answer before continuing.');
       input.reportValidity(); input.setCustomValidity(''); return;
     }
-    parent.postMessage({kind:'room-review-choices',choices,notes:Element.prototype.querySelector.call(form,'textarea')?.value || ''}, '*');
+    const notes = Element.prototype.querySelector.call(form,'textarea');
+    if (fields.some(field=>field.querySelector('input[data-room-needs-note]:checked')) && !notes.value.trim()) {
+      notes.setCustomValidity('Explain your Other choice in Notes.');
+      notes.focus(); notes.reportValidity(); notes.setCustomValidity(''); return;
+    }
+    parent.postMessage({kind:'room-review-choices',choices,notes:notes.value}, '*');
   });`;
   return page.html + '<script nonce="' + escape(nonce) + '">' + script + '</script>';
 }
