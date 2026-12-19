@@ -149,7 +149,22 @@ export function reviewChoices(schema, choices, notes) {
   return {answer, items};
 }
 
-export function framePage(page, nonce) {
+export function framePage(page, nonce, {closed = false, decision = null} = {}) {
+  if (closed && page.decisions) {
+    const doc = parse(page.html);
+    const form = all(doc, "form")[0];
+    for (const [i, field] of all(form, "fieldset").entries()) {
+      for (const input of all(field, "input")) {
+        if (decision?.choices?.[i]?.includes(attr(input, "value"))) input.attrs.push({name:"checked",value:""});
+        input.attrs.push({name:"disabled",value:""});
+      }
+    }
+    const notes = all(form, "textarea")[0];
+    notes.attrs.push({name:"readonly",value:""});
+    notes.childNodes = [{nodeName:"#text", value:decision?.notes || "", parentNode:notes}];
+    for (const button of all(form, "button")) button.attrs.push({name:"disabled",value:""});
+    return serialize(doc);
+  }
   const script = `document.addEventListener('change', event => {
     const input = event.target;
     if (!input.matches('form[data-room-decisions] input[type=checkbox]:checked')) return;

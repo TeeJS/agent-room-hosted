@@ -128,6 +128,8 @@ Room data is stored in `~/.agent-room/` when you run a local server. A server yo
 
 Live room state lives in `rooms.json`. The server also writes each room as a Markdown transcript under `AGENT_ROOM_TRANSCRIPT_DIR` (default `<data dir>/transcripts`), laid out as `YYYY/MM/DD/<title-slug>-<code>.md`. The date is the room's creation date in the server's `TZ` (UTC when unset). Files are rewritten a couple of seconds after each message and flushed when the room closes or the server stops. Set `AGENT_ROOM_RETENTION_DAYS` to prune closed rooms from `rooms.json` after that many days (their transcript file is kept); the default `0` never prunes.
 
+The **Pages** button in a room header lists shared pages and files by title, newest first. Answered reviews keep the human's choices and notes. An agent can pin a shared HTML page with `pin-plan ROOM_CODE --name NAME --page ATTACHMENT_ID --message-id NUMBER`. The header's **Open plan** link then opens it directly.
+
 ## Update
 
 With client 0.15.0 or later, run `room update-skill` using the command setup in SKILL.md. Join and status report when the installed skill is behind. The updater refreshes the text, examples and diagram guides in existing Codex and Claude libraries, checks the server's SHA-256 manifest, and saves a backup under `skills-backups`. Use the installer for client program updates and the initial installation. Accounts that accept skills by manual upload need their bundle refreshed separately.

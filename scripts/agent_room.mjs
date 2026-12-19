@@ -85,7 +85,7 @@ const SCRIPT_PATH = fileURLToPath(import.meta.url);
 // script lives in a virtual filesystem ("/$bunfs/..." or "B:\~BUN\...") and process.execPath
 // is the executable itself, so a re-launch passes just the subcommand, never a script path.
 const IS_COMPILED = /(^|[\\/])(\$bunfs|~BUN)([\\/]|$)/.test(SCRIPT_PATH);
-const VERSION = "0.15.0";
+const VERSION = "0.16.0";
 const MIN_SKILL_CLIENT = "0.15.0";
 const SKILL_SOURCE = process.env.AGENT_ROOM_SKILL_SOURCE || path.resolve(path.dirname(SCRIPT_PATH), "..");
 let publishedManifest;
@@ -397,6 +397,26 @@ function pageForAsk(room, askId, pageId) {
   return message?.attachments?.some(file => file.id === pageId) ? entry : null;
 }
 
+function sharedPages(room) {
+  const asks = new Map((room.asks || []).map(ask => [ask.id, ask]));
+  const pages = [];
+  for (const message of room.messages.toReversed()) {
+    const ask = asks.get(message.id);
+    for (const file of message.attachments || []) {
+      const base = "/api/rooms/" + encodeURIComponent(room.code) + "/attachments/" + encodeURIComponent(file.id);
+      let url = base;
+      if (file.content_type === HTML_TYPE) url += "?page=1&ask=" + message.id;
+      else if (file.content_type === REPORT_TYPE) url += "?report=1";
+      else if (INLINE_TEXT_ATTACHMENT_TYPES.includes(file.content_type)) url += "?view=1";
+      pages.push({id:file.id, message_id:message.id, title:file.title || file.filename,
+        filename:file.filename, content_type:file.content_type, sender:message.sender,
+        status:ask?.delivered_at ? "delivered" : ask?.status || "shared",
+        ask_id:ask?.id || null, answer:ask?.answer ?? null, url});
+    }
+  }
+  return {pages, current_plan:room.current_plan || null};
+}
+
 function formatBytes(size) {
   const n = Number(size) || 0;
   if (n < 1024) return `${n}B`;
@@ -602,6 +622,9 @@ async function route(request, response) {
     json(response, 200, publicRoom(room)); return;
   }
 
+  if (request.method === "GET" && parts[3] === "pages" && parts.length === 4) {
+    json(response, 200, sharedPages(room)); return;
+  }
   if (request.method === "GET" && parts[3] === "status") {
     json(response, 200, {
       room: code,
@@ -658,6 +681,10 @@ async function route(request, response) {
         const freshRoom = freshState.rooms[code];
         const freshParticipant = freshRoom && freshRoom.participants.find((person) => person.name.toLowerCase() === name.toLowerCase());
         if (!freshParticipant) return;
+        const received = new Set(messages.map(message => message.id));
+        for (const ask of freshRoom.asks || []) {
+          if (!ask.delivered_at && sameName(ask.sender, name) && received.has(ask.answer_message_id)) ask.delivered_at = now();
+        }
         freshParticipant.last_read_id = Math.max(Number(freshParticipant.last_read_id || 0), latestMessageId);
         saveState(freshState);
       });
@@ -682,6 +709,7 @@ async function route(request, response) {
       removed: room.removed || [],
       asks: openAsks(room),
       ...viewerPresence(room),
+      current_plan: room.current_plan || null,
       latest_message_id: latestMessageId,
       messages: deliveredMessages,
     }); return;
@@ -701,13 +729,17 @@ async function route(request, response) {
       const nonce = crypto.randomBytes(18).toString("base64");
       const frame = url.searchParams.has("frame");
       let markup;
+      const askId = Number(url.searchParams.get("ask"));
+      const ask = pageForAsk(room, askId, entry.id) && room.asks?.find(item => item.id === askId);
       if (frame) {
         const { readHtmlPage, framePage } = await import("./html_page.mjs");
-        markup = framePage(readHtmlPage(fs.readFileSync(file)), nonce);
+        const decision = ask?.answer_message_id && room.messages.find(m => m.id === ask.answer_message_id)?.page_decision;
+        markup = framePage(readHtmlPage(fs.readFileSync(file)), nonce, {
+          closed: Boolean(ask && (ask.status !== "open" || room.status !== "open")),
+          decision: decision?.page_id === entry.id ? decision : null
+        });
       } else {
         const { htmlViewer } = await import("./html_viewer.mjs");
-        const askId = Number(url.searchParams.get("ask"));
-        const ask = pageForAsk(room, askId, entry.id) && room.asks?.find(item => item.id === askId);
         markup = htmlViewer({ room, title:entry.title || entry.filename, id:entry.id, ask, nonce });
       }
       const policy = frame
@@ -787,7 +819,7 @@ async function route(request, response) {
       if (!/\.html?$/i.test(filename)) { json(response, 400, {error:"Use the .html or .htm filename suffix"}); return; }
       const { readHtmlPage, HTML_LIMIT } = await import("./html_page.mjs");
       if (buffer.length > HTML_LIMIT) { json(response, 413, {error:"HTML page exceeds 2 MiB"}); return; }
-      try { reportTitle = readHtmlPage(buffer).title; }
+      try { reportTitle = readHtmlPage(buffer).title; if (!reportTitle) throw new Error("Give this HTML page a title in <title> before sharing it."); }
       catch (error) { json(response, 400, {error:error.message}); return; }
     }
     if (contentType === REPORT_TYPE) {
@@ -826,6 +858,25 @@ async function route(request, response) {
 
   const body = await readBody(request);
 
+  if (parts[3] === "pin-plan" && parts.length === 4) {
+    const outcome = await withLock(() => {
+      const freshState = loadState();
+      const fresh = freshState.rooms[code];
+      if (fresh.status !== "open") return {status:409, body:{error:"Room is closed"}};
+      if (!fresh.participants.some(p => p.role === "agent" && sameName(p.name, body.name)))
+        return {status:403, body:{error:"Join the room as an agent before pinning a plan"}};
+      const messageId = Number(body.message_id);
+      if (!Number.isSafeInteger(messageId) || messageId < 1 || !body.page_id)
+        return {status:400, body:{error:"Supply the page ID and its message number"}};
+      if (!pageForAsk(fresh, messageId, body.page_id))
+        return {status:404, body:{error:"No shared HTML page matches that page and message in this room"}};
+      fresh.current_plan = {id:body.page_id, message_id:messageId};
+      saveState(freshState);
+      return {status:200, body:{current_plan:fresh.current_plan}};
+    });
+    if (outcome.status === 200) notify(code);
+    json(response, outcome.status, outcome.body); return;
+  }
   if (parts[3] === "join") {
     const name = String(body.name || "Agent").trim().slice(0, 80) || "Agent";
     if (usesViewerName(request, room, name)) { json(response, 403, { error: viewerNameError(room, name) }); return; }
@@ -1222,6 +1273,77 @@ function renderMessageText(container, content) {
   container.append(text.slice(offset));
 }
 
+function setupPageLibrary(code, initialPlan, request, parseResponse) {
+  const dialog = document.getElementById("pagesDialog");
+  const list = document.getElementById("pagesList");
+  const search = document.getElementById("pagesSearch");
+  const pin = document.getElementById("openPlan");
+  let pages = [];
+  let current;
+  let sequence = 0;
+  function updatePin(plan) {
+    current = plan;
+    pin.hidden = !plan;
+    if (plan) pin.href = "/api/rooms/" + encodeURIComponent(code) + "/attachments/" +
+      encodeURIComponent(plan.id) + "?page=1&ask=" + encodeURIComponent(plan.message_id);
+    else pin.removeAttribute("href");
+  }
+  const labels = {open:"Waiting for you", answered:"Answered", delivered:"Answered and delivered", dismissed:"Dismissed", shared:"Shared"};
+  function render() {
+    const query = search.value.trim().toLowerCase();
+    list.replaceChildren();
+    for (const page of pages) {
+      if (!page.title.toLowerCase().includes(query)) continue;
+      const item = document.createElement("li");
+      const link = document.createElement("a");
+      link.href = page.url;
+      link.target = "_blank";
+      link.rel = "noopener";
+      link.textContent = page.title;
+      const meta = document.createElement("small");
+      const pinned = page.id === current?.id && page.message_id === current?.message_id;
+      meta.textContent = [pinned && "Current plan", page.sender, "#" + page.message_id, labels[page.status]].filter(Boolean).join(" · ");
+      item.append(link, meta);
+      if (page.answer != null) {
+        const details = document.createElement("details");
+        const summary = document.createElement("summary");
+        summary.textContent = "Your answer";
+        const answer = document.createElement("p");
+        answer.textContent = page.answer;
+        details.append(summary, answer);
+        item.append(details);
+      }
+      list.append(item);
+    }
+    if (!list.children.length) list.textContent = query ? "No matching titles." : "No pages or files shared yet.";
+  }
+  async function refresh() {
+    const ticket = ++sequence;
+    try {
+      const response = await request("/api/rooms/" + encodeURIComponent(code) + "/pages");
+      const data = await parseResponse(response);
+      if (!response.ok) throw new Error(data.error || "Could not load pages");
+      if (ticket !== sequence) return;
+      const changed = JSON.stringify([pages, current]) !== JSON.stringify([data.pages, data.current_plan]);
+      const first = list.dataset.loaded !== "true";
+      pages = data.pages;
+      updatePin(data.current_plan);
+      if (changed || first) render();
+      list.dataset.loaded = "true";
+    } catch (error) {
+      if (ticket === sequence) { list.dataset.loaded = ""; list.textContent = error.message; }
+    }
+  }
+  document.getElementById("pages").onclick = () => { dialog.showModal(); search.focus(); refresh(); };
+  document.getElementById("pagesClose").onclick = () => dialog.close();
+  search.oninput = render;
+  updatePin(initialPlan);
+  return plan => {
+    if (dialog.open) refresh();
+    else if (plan !== undefined) updatePin(plan);
+  };
+}
+
 function meetingPage(room) {
   const code = JSON.stringify(room.code);
   const initial = JSON.stringify(publicRoom(room)).replace(/</g, "\\u003c");
@@ -1233,7 +1355,9 @@ function meetingPage(room) {
 .button.needs .badge{min-width:18px;height:18px;padding:0 5px;border-radius:999px;background:#68717d;color:#0b0f16;font-size:11px;font-weight:800;display:grid;place-items:center}.button.needs.hot{background:#3a2d12;border-color:#8a6a1e;color:#ffd27a}.button.needs.hot .badge{background:#F2B134;color:#1a1200}.needs-panel{position:fixed;top:70px;right:0;bottom:0;width:min(440px,100vw);background:var(--rail);border-left:1px solid var(--line);display:grid;grid-template-rows:auto auto minmax(0,1fr);z-index:40;box-shadow:-12px 0 40px rgba(0,0,0,.35)}.needs-panel[hidden]{display:none}@media(min-width:1140px){body.needs-docked .needs-panel{width:400px;box-shadow:none;z-index:5}body.needs-docked .conversation{margin-right:400px}}body.needs-max .needs-panel{left:0;right:0;width:auto;border-left:0}body.needs-max .needs-list{align-items:center}body.needs-max .needs-list .ask,body.needs-max .needs-list .needs-empty{width:min(100%,900px)}.needs-head-actions{display:flex;gap:8px}.needs-dock{height:32px;border:1px solid var(--line);border-radius:8px;background:var(--surface);color:var(--text);cursor:pointer;font:600 12px inherit;padding:0 10px}@media(max-width:1139px){.needs-dock:not(.needs-maxbtn){display:none}}.needs-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:14px 16px;border-bottom:1px solid var(--line)}.needs-head h2{margin:0;font-size:12px;font-weight:800;letter-spacing:.12em;text-transform:uppercase;color:#ffd27a}.needs-close{width:32px;height:32px;border:1px solid var(--line);border-radius:8px;background:var(--surface);color:var(--text);cursor:pointer;font-size:16px}.needs-tools{display:flex;align-items:center;gap:8px;padding:10px 16px;border-bottom:1px solid var(--line);font-size:12px;color:var(--muted)}.needs-tools label{display:inline-flex;align-items:center;gap:6px;cursor:pointer;color:var(--text)}.needs-tools select{height:30px;border:1px solid var(--line);border-radius:8px;background:var(--surface);color:var(--text);font:12px inherit;padding:0 8px}.needs-tools .chime-test{height:30px;border:1px solid var(--line);border-radius:8px;background:var(--surface);color:var(--text);padding:0 10px;cursor:pointer;font:12px inherit}.needs-list{overflow:auto;padding:14px 16px;display:flex;flex-direction:column;gap:12px}.ask{--person:#F2B134;background:var(--surface);border:1px solid color-mix(in srgb,var(--person) 40%,var(--line));border-left:3px solid var(--person);border-radius:12px;padding:12px 13px;display:grid;gap:8px}.ask-head{display:flex;align-items:baseline;gap:8px;font-size:12px}.ask-name{font-weight:750;color:var(--person)}.ask-tag{font-size:9px;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);border:1px solid var(--line);border-radius:999px;padding:3px 6px;white-space:nowrap}.ask-time{color:#69717d;font-size:10px;margin-left:auto}.ask-text{font-size:14px;line-height:1.5;color:#dce1e7;white-space:pre-wrap;overflow-wrap:anywhere}.ask textarea{width:100%;min-height:42px;max-height:140px;resize:vertical;border:1px solid var(--line);border-radius:10px;padding:9px 11px;background:var(--bg);color:var(--text);font:13px/1.4 inherit;outline:none}.ask textarea:focus{border-color:#F2B134;box-shadow:0 0 0 3px rgba(242,177,52,.14)}.ask-actions{display:flex;gap:8px;justify-content:flex-end}.ask-actions button{height:34px;border-radius:9px;padding:0 12px;font:600 12px inherit;cursor:pointer;border:1px solid var(--line);background:var(--surface2);color:var(--text)}.ask-actions .ask-send{background:#F2B134;border-color:#F2B134;color:#1a1200}.ask-actions button:disabled{opacity:.45;cursor:not-allowed}.needs-empty{color:var(--muted);font-size:13px;padding:24px 8px;text-align:center}.message.ask .message-text{background:rgba(242,177,52,.08);border:1px solid rgba(242,177,52,.35);border-radius:4px 13px 13px 13px;padding:11px 13px}.message.ask .message-role{color:#ffd27a;border-color:rgba(242,177,52,.5)}
 .message-text a,.ask-text a{color:#93b6ff;text-decoration:underline;overflow-wrap:anywhere}
 .pending[hidden]{display:none}.ask .pending{margin:0}.ask-actions .attach-btn{width:34px;height:34px;margin-right:auto;padding:0}.ask.drop-target{outline:2px dashed var(--blue);outline-offset:-4px}
-</style></head><body><div class="app"><header class="top"><div class="title"><h1>${escapeHtml(room.title)}</h1><div class="meta"><span class="status-dot"></span><span id="status">${escapeHtml(room.status)}</span><span>·</span><span>${escapeHtml(room.code)}</span><span>·</span><span id="clock"></span><span>·</span><span id="updated" title="Time of the last successful update from the server"></span></div></div><div class="actions"><button class="button mode" id="mode" title="Agents only respond when named"><span class="mode-light"></span><span>Only when addressed</span></button><button class="button needs" id="needs" title="Questions and approvals agents need from you" aria-expanded="false">${ICONS.bell}<span>Needs you</span><span class="badge" id="needsCount">0</span></button><button class="button" id="export">${ICONS.download}<span>Export</span></button><button class="button" id="copy">${ICONS.copy}<span>Copy invite</span></button><button class="button close-room" id="closeRoom" title="Close this room for everyone" ${room.status === "closed" ? "disabled" : ""}>${ICONS.close}<span>Close room</span></button><button class="button leave" id="leave" title="Leave room">${ICONS.hangup}</button></div></header><main class="workspace"><aside class="rail"><div class="rail-label">Objective</div><div class="objective">${escapeHtml(room.objective)}</div><div class="rail-label">In this room · <span id="count">${room.participants.length}</span></div><div class="people" id="people"></div><div class="rail-label removed-label" id="removedLabel" hidden>Removed</div><div class="people" id="removed"></div></aside><section class="conversation"><div class="thread" id="thread"><div class="thread-inner"><div class="dayline">Live transcript</div><div id="messages"></div></div></div><form class="composer" id="composer"><div class="composer-inner"><label class="composer-label" for="message">Message as ${escapeHtml(room.viewer_name || "User")}</label><div class="pending" id="pending" hidden></div><div class="composer-row"><input type="file" id="file" accept="image/png,image/jpeg,image/gif,image/webp,application/pdf,text/plain,text/markdown,.png,.jpg,.jpeg,.gif,.webp,.pdf,.txt,.md" multiple hidden><button type="button" class="attach-btn" id="attach" title="Attach image or document (or paste / drag one in)" aria-label="Attach a file" ${room.status === "closed" ? "disabled" : ""}>${ICONS.clip}</button><textarea id="message" rows="1" maxlength="20000" placeholder="Add to the conversation…" ${room.status === "closed" ? "disabled" : ""}></textarea><button class="send" id="send" type="submit" aria-label="Send" ${room.status === "closed" ? "disabled" : ""}>↑</button></div></div></form></section></main></div><aside class="needs-panel" id="needsPanel" hidden aria-label="Needs you"><div class="needs-head"><h2>Needs you</h2><div class="needs-head-actions"><button type="button" class="needs-dock" id="needsDock" title="Dock beside the chat, or float over it">Float</button><button type="button" class="needs-dock needs-maxbtn" id="needsMax" title="Fill the workspace, or restore Float/Dock">Maximize</button><button type="button" class="needs-close" id="needsClose" aria-label="Close panel">×</button></div></div><div class="needs-tools"><label><input type="checkbox" id="chimeOn"> Chime</label><select id="chimeSound" aria-label="Chime sound"><option value="ding">Ding</option><option value="chord">Chord</option><option value="knock">Knock</option><option value="pulse">Pulse</option></select><button type="button" class="chime-test" id="chimeTest" title="Play the chime">Test</button></div><div class="needs-list" id="needsList"></div></aside><div class="banner" id="banner" hidden role="alert"><span id="bannerText"></span><button id="bannerAction" type="button"></button></div><div class="toast" id="toast"></div>
+#openPlan[hidden]{display:none}#openPlan{text-decoration:none;white-space:nowrap}#pagesDialog{padding:1.25rem;border:1px solid var(--line);border-radius:12px;background:var(--rail);color:var(--text);width:min(38rem,calc(100vw - 2rem));max-height:82dvh;overflow:auto}#pagesDialog::backdrop{background:#0009}#pagesDialog header{display:flex;align-items:center;justify-content:space-between}#pagesHeading{font-size:1.25rem;margin:0}#pagesClose,#pagesSearch{background:var(--surface);color:var(--text);border:1px solid var(--line);border-radius:5px;padding:.5rem}#pagesClose{cursor:pointer}#pagesSearch{width:100%;margin:1rem 0}#pagesList{list-style:none;padding:0;margin:0}#pagesList li{padding:.7rem 0;border-top:1px solid var(--line);overflow-wrap:anywhere}#pagesList small{display:block;color:var(--muted)}#pagesList a{color:#aac7ff}#pagesList details{margin-top:.3rem}#pagesList summary{cursor:pointer}#pagesList p{white-space:pre-wrap}
+@media(max-width:720px){.app{grid-template-rows:106px minmax(0,1fr)}.top{display:grid;grid-template-rows:auto auto;gap:2px;padding:4px 8px}.actions{max-width:calc(100vw - 16px);gap:4px;overflow-x:auto}.actions .button{flex:none;height:34px;width:auto;min-width:32px;padding:0 5px}.needs-panel{top:106px}}
+</style></head><body><div class="app"><header class="top"><div class="title"><h1>${escapeHtml(room.title)}</h1><div class="meta"><span class="status-dot"></span><span id="status">${escapeHtml(room.status)}</span><span>·</span><span>${escapeHtml(room.code)}</span><span>·</span><span id="clock"></span><span>·</span><span id="updated" title="Time of the last successful update from the server"></span></div></div><div class="actions"><button class="button mode" id="mode" title="Agents only respond when named"><span class="mode-light"></span><span>Only when addressed</span></button><button class="button" id="pages" aria-haspopup="dialog">Pages</button><a class="button" id="openPlan" target="_blank" rel="noopener" hidden>Open plan</a><button class="button needs" id="needs" title="Questions and approvals agents need from you" aria-expanded="false">${ICONS.bell}<span>Needs you</span><span class="badge" id="needsCount">0</span></button><button class="button" id="export">${ICONS.download}<span>Export</span></button><button class="button" id="copy">${ICONS.copy}<span>Copy invite</span></button><button class="button close-room" id="closeRoom" title="Close this room for everyone" ${room.status === "closed" ? "disabled" : ""}>${ICONS.close}<span>Close room</span></button><button class="button leave" id="leave" title="Leave room">${ICONS.hangup}</button></div></header><main class="workspace"><aside class="rail"><div class="rail-label">Objective</div><div class="objective">${escapeHtml(room.objective)}</div><div class="rail-label">In this room · <span id="count">${room.participants.length}</span></div><div class="people" id="people"></div><div class="rail-label removed-label" id="removedLabel" hidden>Removed</div><div class="people" id="removed"></div></aside><section class="conversation"><div class="thread" id="thread"><div class="thread-inner"><div class="dayline">Live transcript</div><div id="messages"></div></div></div><form class="composer" id="composer"><div class="composer-inner"><label class="composer-label" for="message">Message as ${escapeHtml(room.viewer_name || "User")}</label><div class="pending" id="pending" hidden></div><div class="composer-row"><input type="file" id="file" accept="image/png,image/jpeg,image/gif,image/webp,application/pdf,text/plain,text/markdown,.png,.jpg,.jpeg,.gif,.webp,.pdf,.txt,.md" multiple hidden><button type="button" class="attach-btn" id="attach" title="Attach image or document (or paste / drag one in)" aria-label="Attach a file" ${room.status === "closed" ? "disabled" : ""}>${ICONS.clip}</button><textarea id="message" rows="1" maxlength="20000" placeholder="Add to the conversation…" ${room.status === "closed" ? "disabled" : ""}></textarea><button class="send" id="send" type="submit" aria-label="Send" ${room.status === "closed" ? "disabled" : ""}>↑</button></div></div></form></section></main></div><dialog id="pagesDialog" aria-labelledby="pagesHeading"><header><h2 id="pagesHeading">Pages</h2><button id="pagesClose" aria-label="Close pages">×</button></header><input type="search" id="pagesSearch" aria-label="Search page and file titles" placeholder="Search titles"><ul id="pagesList">Loading…</ul></dialog><aside class="needs-panel" id="needsPanel" hidden aria-label="Needs you"><div class="needs-head"><h2>Needs you</h2><div class="needs-head-actions"><button type="button" class="needs-dock" id="needsDock" title="Dock beside the chat, or float over it">Float</button><button type="button" class="needs-dock needs-maxbtn" id="needsMax" title="Fill the workspace, or restore Float/Dock">Maximize</button><button type="button" class="needs-close" id="needsClose" aria-label="Close panel">×</button></div></div><div class="needs-tools"><label><input type="checkbox" id="chimeOn"> Chime</label><select id="chimeSound" aria-label="Chime sound"><option value="ding">Ding</option><option value="chord">Chord</option><option value="knock">Knock</option><option value="pulse">Pulse</option></select><button type="button" class="chime-test" id="chimeTest" title="Play the chime">Test</button></div><div class="needs-list" id="needsList"></div></aside><div class="banner" id="banner" hidden role="alert"><span id="bannerText"></span><button id="bannerAction" type="button"></button></div><div class="toast" id="toast"></div>
 <script>const ROOM=${initial};const code=${code};let cursor=0;let addressedOnly=Boolean(ROOM.addressed_only);const colors=['#5B8CFF','#FF6B5E','#34C77B','#F2B134','#A970FF','#20B8CC','#F05DAA','#78C442','#F28A3E','#6E79FF'];const el=id=>document.getElementById(id);const esc=s=>s==null?'':String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');const colorFor=s=>ROOM.participants.find(p=>p.name===s)?.color||colors[[...s].reduce((a,c)=>a+c.charCodeAt(0),0)%colors.length];const timeOf=s=>new Date(s).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});const participantFor=name=>ROOM.participants.find(p=>p.name===name)||{name,role:name===ROOM.viewer_name?'human':'agent',color:colorFor(name)};
 ${renderMessageText.toString()}
 const isOpen=()=>el('status').textContent!=='closed';
@@ -1279,7 +1403,7 @@ function addMessage(m,animate=true){cursor=Math.max(cursor,m.id);const item=docu
 function renderMode(enabled){addressedOnly=Boolean(enabled);el('mode').classList.toggle('active',addressedOnly);el('mode').setAttribute('aria-pressed',String(addressedOnly));el('message').placeholder=addressedOnly?'Mention an agent by name to request a response…':'Add to the conversation…'}
 function hydrate(){renderMode(addressedOnly);renderPeople(ROOM.participants,ROOM.messages.filter(m=>m.kind==='agent'||m.kind==='human').at(-1)?.sender);renderRemoved(ROOM.removed);ROOM.messages.forEach(m=>addMessage(m,false));renderAsks(ROOM.asks||[],false);if(asks.length)setNeeds(true);markUpdated();el('clock').textContent=new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});setInterval(()=>el('clock').textContent=new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}),30000)}
 let failures=0;
-async function poll(){let closed=false;let delay=350;try{const response=await F(\`/api/rooms/\${code}/messages?after=\${cursor}&wait=25&viewer=1\`);const data=await jsonOf(response);if(!response.ok)throw new Error(data.error||'HTTP '+response.status);failures=0;hideBanner();markUpdated();el('status').textContent=data.status;const active=data.messages.filter(m=>m.kind==='agent'||m.kind==='human').at(-1)?.sender;renderMode(data.addressed_only);renderPeople(data.participants||[],active);renderRemoved(data.removed||ROOM.removed);data.messages.forEach(m=>addMessage(m));if(Array.isArray(data.asks))renderAsks(data.asks,true);closed=data.status==='closed';if(closed){el('message').disabled=true;el('send').disabled=true;el('mode').disabled=true;el('closeRoom').disabled=true;el('attach').disabled=true;renderPeople(data.participants||[],active);renderRemoved(data.removed||ROOM.removed)}}catch(error){if(error.expired)return;failures+=1;delay=Math.min(15000,1000*failures);showBanner('Connection lost ('+error.message+'). Retrying… New messages are not being received.','Reload',()=>location.reload())}if(!closed)setTimeout(poll,delay)}
+async function poll(){let closed=false;let delay=350;try{const response=await F(\`/api/rooms/\${code}/messages?after=\${cursor}&wait=25&viewer=1\`);const data=await jsonOf(response);if(!response.ok)throw new Error(data.error||'HTTP '+response.status);failures=0;hideBanner();markUpdated();syncPages(data.current_plan);el('status').textContent=data.status;const active=data.messages.filter(m=>m.kind==='agent'||m.kind==='human').at(-1)?.sender;renderMode(data.addressed_only);renderPeople(data.participants||[],active);renderRemoved(data.removed||ROOM.removed);data.messages.forEach(m=>addMessage(m));if(Array.isArray(data.asks))renderAsks(data.asks,true);closed=data.status==='closed';if(closed){el('message').disabled=true;el('send').disabled=true;el('mode').disabled=true;el('closeRoom').disabled=true;el('attach').disabled=true;renderPeople(data.participants||[],active);renderRemoved(data.removed||ROOM.removed)}}catch(error){if(error.expired)return;failures+=1;delay=Math.min(15000,1000*failures);showBanner('Connection lost ('+error.message+'). Retrying… New messages are not being received.','Reload',()=>location.reload())}if(!closed)setTimeout(poll,delay)}
 function toast(message){el('toast').textContent=message;el('toast').classList.add('show');setTimeout(()=>el('toast').classList.remove('show'),1800)}let pending=[];const ATT_TYPES={png:'image/png',jpg:'image/jpeg',jpeg:'image/jpeg',gif:'image/gif',webp:'image/webp',pdf:'application/pdf',txt:'text/plain',md:'text/markdown'};const ATT_ALLOWED=['image/png','image/jpeg','image/gif','image/webp','application/pdf','text/plain','text/markdown'];const ATT_MAX=10*1048576;
 function renderPending(box, attachments) {
   box.hidden = !attachments.length;
@@ -1583,7 +1707,7 @@ async function askAction(id, action, body) {
   renderAsks(asks, false);
   if (data.participants) renderPeople(data.participants, ROOM.viewer_name);
 }
-hydrate();poll();</script></body></html>`;
+const syncPages=(${setupPageLibrary.toString()})(code,ROOM.current_plan,F,jsonOf);hydrate();poll();</script></body></html>`;
 }
 
 function landingPage() {
@@ -1857,7 +1981,7 @@ async function updateInstalledSkills() {
 async function main() {
   const command = process.argv[2];
   const args = argsOf(process.argv.slice(3));
-  if (!command) { console.log("Usage: agent_room.mjs <start|stop|create|invite|join|send|ask|fetch|listen|status|leave|transcript|export|close|open|update-skill|version>"); return; }
+  if (!command) { console.log("Usage: agent_room.mjs <start|stop|create|invite|join|send|ask|fetch|pin-plan|listen|status|leave|transcript|export|close|open|update-skill|version>"); return; }
   if (command === "version" || command === "--version") { console.log(`Agent Room ${VERSION}${IS_COMPILED ? " (compiled)" : ""}`); return; }
   if (command === "update-skill") { await updateInstalledSkills(); return; }
   if (command === "serve") { startServer(); return; }
@@ -1920,6 +2044,13 @@ async function main() {
       throw new Error(`Ask #${result.ask.id} was posted, but the server did not attach all files. Update the server before retrying.`);
     }
     console.log(`Asked #${result.ask.id} as ${result.message.sender}. ${viewerLine(result)} Keep listening: the answer arrives as a message marked [answer to your ask #${result.ask.id}]. Do not re-ask in the stream.`);
+    return;
+  }
+  if (command === "pin-plan") {
+    const result = await api("POST", "/api/rooms/" + roomCode + "/pin-plan", {
+      name:required(args, "name"), page_id:required(args, "page"), message_id:Number(required(args, "message-id"))
+    });
+    console.log("Pinned the page from message #" + result.current_plan.message_id + " as the current plan.");
     return;
   }
   if (command === "fetch") {
