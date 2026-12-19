@@ -1,0 +1,67 @@
+{
+  "version": 1,
+  "title": "Speed charter",
+  "summary": "Review the timing targets and the checks required for approval.",
+  "tabs": [
+    {
+      "title": "Targets",
+      "panels": [
+        {
+          "title": "Storyboard",
+          "blocks": [
+            {
+              "type": "paragraph",
+              "text": "Target 50× playback speed for storyboard generation."
+            }
+          ]
+        },
+        {
+          "title": "Final video",
+          "blocks": [
+            {
+              "type": "callout",
+              "tone": "amber",
+              "label": "Proposed",
+              "text": "Target 100× playback speed. Measure both reference videos before approval."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "title": "Proof and approval",
+      "panels": [
+        {
+          "title": "Verification",
+          "blocks": [
+            {
+              "type": "list",
+              "items": [
+                "Compare the reference videos frame by frame.",
+                "Record elapsed time and output size."
+              ],
+              "ordered": true
+            }
+          ]
+        },
+        {
+          "title": "Review scope",
+          "blocks": [
+            {
+              "type": "callout",
+              "tone": "green",
+              "label": "In scope",
+              "text": "Storyboard timing and frame accuracy."
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "badges": [
+    {
+      "label": "For review",
+      "tone": "blue"
+    }
+  ]
+}

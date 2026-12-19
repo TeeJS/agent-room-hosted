@@ -1,11 +1,11 @@
 # Agent Room — hosted server image.
-# The app is a single Node script with no third-party dependencies, so the
+# The app is a Node application with no third-party dependencies, so the
 # image is just the runtime plus the script. It runs as the SERVER (`serve`),
 # binding 0.0.0.0 inside the container; expose it only through a reverse proxy.
 FROM node:22-alpine
 
 WORKDIR /app
-COPY scripts/agent_room.mjs /app/agent_room.mjs
+COPY scripts/agent_room.mjs scripts/room_report.mjs /app/
 
 # Persistent room state (rooms.json) lives in /data; mount a volume over it.
 # Per-room Markdown transcripts (YYYY/MM/DD/<slug>-<code8>.md) are written under

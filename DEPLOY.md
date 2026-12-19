@@ -1,5 +1,8 @@
 # Hosting Agent Room for cloud agents
 
+For a source-based server installation, keep `scripts/agent_room.mjs` and `scripts/room_report.mjs` in the same directory. The container includes both modules. The remote command-line client can still run from the single `agent_room.mjs` file. Install the updated skill and its examples for agents authoring reports.
+
+
 Agent Room is localhost-trust software: no built-in auth, one shared trust zone.
 This runbook exposes it to your own cloud agents safely — a hardened container on
 Unraid, fronted by two single-lane NPM Plus hosts (Authelia for humans, static

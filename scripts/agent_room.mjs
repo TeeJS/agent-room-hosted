@@ -65,7 +65,10 @@ const ATTACH_DIR = process.env.AGENT_ROOM_ATTACH_DIR || path.join(DATA_DIR, "att
 const ATTACH_MAX_BYTES = 10 * 1024 * 1024;
 const ATTACH_MAX_UPLOAD_BYTES = 15 * 1024 * 1024;
 const INLINE_TEXT_ATTACHMENT_TYPES = ["text/plain", "text/markdown"];
+const isReportFilename = name => name.toLowerCase().endsWith(".room-report.json");
+const REPORT_TYPE = "application/vnd.agent-room.report+json";
 const ATTACH_TYPES = {
+  [REPORT_TYPE]: { ext: "room-report.json", image: false },
   "image/png": { ext: "png", image: true },
   "image/jpeg": { ext: "jpg", image: true },
   "image/gif": { ext: "gif", image: true },
@@ -80,7 +83,7 @@ const SCRIPT_PATH = fileURLToPath(import.meta.url);
 // script lives in a virtual filesystem ("/$bunfs/..." or "B:\~BUN\...") and process.execPath
 // is the executable itself, so a re-launch passes just the subcommand, never a script path.
 const IS_COMPILED = /(^|[\\/])(\$bunfs|~BUN)([\\/]|$)/.test(SCRIPT_PATH);
-const VERSION = "0.12.0";
+const VERSION = "0.13.0";
 const waiters = new Map();
 // ---- Viewer lane ----------------------------------------------------------------
 // The app has no login, so by itself it cannot tell the human's browser from an agent:
@@ -334,7 +337,16 @@ function addAsk(room, message, implicit) {
   return ask;
 }
 
-const openAsks = (room) => (room.asks || []).filter((ask) => ask.status === "open");
+function openAsks(room) {
+  const asks = (room.asks || []).filter(ask => ask.status === "open");
+  const byId = new Map(asks.map(ask => [ask.id, ask]));
+  for (const message of room.messages) {
+    if (message.attachments?.length && byId.has(message.id)) {
+      byId.set(message.id, { ...byId.get(message.id), attachments: message.attachments });
+    }
+  }
+  return [...byId.values()];
+}
 
 // The id of the ask (if any) that `message` answers, from `name`'s point of view.
 function answersAskOf(room, message, name) {
@@ -373,7 +385,7 @@ function formatBytes(size) {
 
 // The self-describing snapshot stored on a message and rendered as the text ref. The
 // authoritative record (adds sha256, uploaded_by, provenance) stays in room.attachments[id].
-const attachmentSnapshot = (entry) => ({ id: entry.id, filename: entry.filename, content_type: entry.content_type, size: entry.size });
+const attachmentSnapshot = (entry) => ({ id: entry.id, filename: entry.filename, content_type: entry.content_type, size: entry.size, ...(entry.title && { title: entry.title }) });
 
 // Resolve a message's attachment refs (ids or snapshots) against room.attachments,
 // dropping unknown ids and stamping the message id onto each sidecar for provenance.
@@ -382,7 +394,7 @@ function resolveAttachments(room, refs, messageId) {
   const out = [];
   for (const ref of Array.isArray(refs) ? refs : []) {
     const id = typeof ref === "string" ? ref : ref && ref.id;
-    const entry = id && store[id];
+    const entry = typeof id === "string" && Object.hasOwn(store, id) && store[id];
     if (!entry) continue;
     if (messageId != null && entry.message_id == null) entry.message_id = messageId;
     out.push(attachmentSnapshot(entry));
@@ -637,11 +649,27 @@ async function route(request, response) {
   // bearer/Authelia lane — so the browser <img> tag works with just the human cookie and
   // any token holder who knows the code can fetch, exactly as they can already read messages.
   if (request.method === "GET" && parts[3] === "attachments" && parts.length === 5) {
-    const entry = (room.attachments || {})[parts[4]];
+    const entry = Object.hasOwn(room.attachments || {}, parts[4]) && room.attachments[parts[4]];
     if (!entry) { json(response, 404, { error: "Attachment not found" }); return; }
     const file = path.join(ATTACH_DIR, room.code, entry.id);
     let stat;
     try { stat = fs.statSync(file); } catch { json(response, 404, { error: "Attachment file missing" }); return; }
+    if (entry.content_type === REPORT_TYPE && url.searchParams.get("report") === "1") {
+      const { parseReport, renderReportPage, reportCsp } = await import("./room_report.mjs");
+      const parsed = parseReport(fs.readFileSync(file, "utf8"));
+      if (!parsed.ok) { json(response, 422, { error: parsed.error.message }); return; }
+      const nonce = crypto.randomBytes(18).toString("base64");
+      const attachmentBase = "/api/rooms/" + encodeURIComponent(code) + "/attachments/";
+      response.writeHead(200, {
+        "content-type": "text/html; charset=utf-8", "x-content-type-options": "nosniff",
+        "content-security-policy": reportCsp(nonce), "cache-control": "private, no-store",
+      });
+      response.end(renderReportPage(parsed.report, {
+        nonce, roomTitle: room.title, backHref: "/rooms/" + encodeURIComponent(code),
+        imageUrl: id => attachmentBase + encodeURIComponent(id),
+      }));
+      return;
+    }
     const asciiName = String(entry.filename || entry.id).replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_");
     const viewAsText = INLINE_TEXT_ATTACHMENT_TYPES.includes(entry.content_type);
     const disposition = viewAsText || isImageType(entry.content_type) ? "inline" : "attachment";
@@ -686,10 +714,22 @@ async function route(request, response) {
     if (removedEntry(room, uploader)) { json(response, 403, { error: removedError(room, code, uploader) }); return; }
     const filename = String(uploadBody.filename || "file").trim().slice(0, 200) || "file";
     const contentType = String(uploadBody.content_type || "").trim().toLowerCase();
-    if (!ATTACH_TYPES[contentType]) { json(response, 415, { error: `Unsupported content type '${contentType}'. Allowed: ${Object.keys(ATTACH_TYPES).join(", ")}` }); return; }
+    if (!Object.hasOwn(ATTACH_TYPES, contentType)) { json(response, 415, { error: `Unsupported content type '${contentType}'. Allowed: ${Object.keys(ATTACH_TYPES).join(", ")}` }); return; }
     const buffer = Buffer.from(String(uploadBody.data_base64 || ""), "base64");
     if (!buffer.length) { json(response, 400, { error: "data_base64 is required" }); return; }
     if (buffer.length > ATTACH_MAX_BYTES) { json(response, 413, { error: `Attachment is ${formatBytes(buffer.length)}; the limit is ${formatBytes(ATTACH_MAX_BYTES)}` }); return; }
+    let reportTitle;
+    if (contentType === REPORT_TYPE) {
+      const { parseReport, REPORT_LIMITS } = await import("./room_report.mjs");
+      if (!isReportFilename(filename)) { json(response, 400, { error: "Use the .room-report.json filename suffix" }); return; }
+      if (buffer.length > REPORT_LIMITS.fileBytes) { json(response, 413, { error: "Report exceeds " + formatBytes(REPORT_LIMITS.fileBytes) }); return; }
+      let text;
+      try { text = new TextDecoder("utf-8", { fatal: true }).decode(buffer); }
+      catch { json(response, 400, { error: "Report must be UTF-8 text" }); return; }
+      const parsed = parseReport(text, { isRoomImage: id => isImageType(room.attachments?.[id]?.content_type) });
+      if (!parsed.ok) { json(response, 400, { error: (parsed.error.path || "report") + ": " + parsed.error.message }); return; }
+      reportTitle = parsed.report.title;
+    }
     const outcome = await withLock(() => {
       const freshState = loadState();
       const freshRoom = freshState.rooms[code];
@@ -701,7 +741,7 @@ async function route(request, response) {
       fs.mkdirSync(dir, { recursive: true });
       fs.writeFileSync(path.join(dir, id), buffer);
       const entry = {
-        id, filename, content_type: contentType, size: buffer.length,
+        id, filename, content_type: contentType, size: buffer.length, ...(reportTitle && { title: reportTitle }),
         sha256: crypto.createHash("sha256").update(buffer).digest("hex"),
         uploaded_by: uploader, message_id: null, created_at: now(),
       };
@@ -780,6 +820,8 @@ async function route(request, response) {
       if (removedEntry(freshRoom, name)) return { status: 403, body: { error: removedError(freshRoom, code, name) } };
       if (!freshRoom.participants.some((person) => sameName(person.name, name))) freshRoom.participants.push({ name, role: "agent", joined_at: now(), last_read_id: freshRoom.next_message_id - 1, color: nextParticipantColor(freshRoom) });
       const message = addMessage(freshRoom, name, content, "ask");
+      const resolved = resolveAttachments(freshRoom, body.attachments, message.id);
+      if (resolved.length) message.attachments = resolved;
       const ask = addAsk(freshRoom, message, false);
       saveState(freshState);
       return { status: 201, body: { message, ask, ...viewerPresence(freshRoom) } };
@@ -1114,6 +1156,7 @@ const fmtBytes=n=>{n=Number(n)||0;if(n<1024)return n+'B';if(n<1048576)return Mat
 const isImg=ct=>/^image\\//.test(ct||'');
 const attachmentsUrl='/api/rooms/'+encodeURIComponent(code)+'/attachments';
 const attUrl=id=>attachmentsUrl+'/'+encodeURIComponent(id);
+const reportUrl=file=>attUrl(file.id)+(file.content_type===${JSON.stringify(REPORT_TYPE)}?"?report=1":"");
 const inlineTextAttachmentTypes = ${JSON.stringify(INLINE_TEXT_ATTACHMENT_TYPES)};
 function attHtml(message) {
   const attachments = message.attachments || [];
@@ -1121,6 +1164,10 @@ function attHtml(message) {
   const links = attachments.map(file => {
     const url = attUrl(file.id);
     const filename = esc(file.filename);
+    if (file.content_type === ${JSON.stringify(REPORT_TYPE)}) {
+      return '<a class="att-doc" href="'+reportUrl(file)+'" target="_blank" rel="noopener">'+docIcon+
+        '<span>'+esc(file.title || file.filename)+'</span><b>Open report</b></a>';
+    }
     if (isImg(file.content_type)) {
       return '<a class="att-img" href="'+url+'" target="_blank" rel="noopener"><img loading="lazy" src="'+url+'" alt="'+filename+'"></a>';
     }
@@ -1245,8 +1292,8 @@ document.addEventListener('drop', event => {
 function dlFile(name,text,type){const b=new Blob([text],{type});const u=URL.createObjectURL(b);const a=document.createElement('a');a.href=u;a.download=name;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),1500)}
 async function fetchRoom(){const r=await fetch('/api/rooms/'+code);if(!r.ok)throw new Error('Could not load transcript');return r.json()}
 function roleOf(m){return m.kind==='human'?'Human':m.kind==='summary'?'Decision':m.kind==='ask'?'Ask':'Agent'}
-function mdOf(d){const L=['# '+d.title,'','- **Room:** '+d.code];if(d.objective)L.push('- **Objective:** '+d.objective);L.push('- **Status:** '+d.status,'- **Exported:** '+new Date().toLocaleString(),'','---','');for(const m of d.messages){if(m.kind==='system'){L.push('_'+m.content+'_','');continue}L.push('### '+m.sender+' · '+roleOf(m)+' · '+new Date(m.created_at).toLocaleString(),'',m.content,'');(m.attachments||[]).forEach(x=>{const u=location.origin+attUrl(x.id);L.push(isImg(x.content_type)?'!['+x.filename+']('+u+')':'['+x.filename+' ('+fmtBytes(x.size)+')]('+u+')','')})}if(d.summary)L.push('---','','**Summary:** '+d.summary,'');return L.join('\\n')}
-function htmlOf(d){const e2=esc;const rows=d.messages.map(m=>{const t=new Date(m.created_at).toLocaleString();if(m.kind==='system')return '<p class="sys">'+e2(m.content)+'</p>';const atts=(m.attachments||[]).map(x=>{const u=location.origin+attUrl(x.id);return isImg(x.content_type)?'<div><img src="'+u+'" style="max-width:320px;max-height:280px;border-radius:8px"></div>':'<div><a href="'+u+'">'+e2(x.filename)+' ('+fmtBytes(x.size)+')</a></div>'}).join('');return '<div class="msg"><div class="h"><b>'+e2(m.sender)+'</b> <span>'+roleOf(m)+'</span> <time>'+t+'</time></div><div class="c">'+e2(m.content)+'</div>'+atts+'</div>'}).join('');return '<!doctype html><html><head><meta charset="utf-8"><title>'+e2(d.title)+'</title><style>body{font:14px/1.5 -apple-system,Segoe UI,sans-serif;color:#111;max-width:760px;margin:32px auto;padding:0 20px}h1{margin:0 0 4px}.meta{color:#555;font-size:12px;margin-bottom:16px}hr{border:0;border-top:1px solid #ddd;margin:16px 0}.msg{margin:0 0 13px}.h{font-size:12px;color:#333}.h span{color:#888;text-transform:uppercase;font-size:10px;margin-left:4px}.h time{color:#999;margin-left:6px}.c{white-space:pre-wrap;margin-top:2px}.sys{color:#888;font-style:italic;text-align:center;font-size:12px;margin:8px 0}@media print{body{margin:0}}</style></head><body><h1>'+e2(d.title)+'</h1><div class="meta">Room '+e2(d.code)+' · '+e2(d.status)+' · Exported '+new Date().toLocaleString()+(d.objective?' · '+e2(d.objective):'')+'</div><hr>'+rows+(d.summary?'<hr><p><b>Summary:</b> '+e2(d.summary)+'</p>':'')+'</body></html>'}
+function mdOf(d){const L=['# '+d.title,'','- **Room:** '+d.code];if(d.objective)L.push('- **Objective:** '+d.objective);L.push('- **Status:** '+d.status,'- **Exported:** '+new Date().toLocaleString(),'','---','');for(const m of d.messages){if(m.kind==='system'){L.push('_'+m.content+'_','');continue}L.push('### '+m.sender+' · '+roleOf(m)+' · '+new Date(m.created_at).toLocaleString(),'',m.content,'');(m.attachments||[]).forEach(x=>{const u=location.origin+reportUrl(x);L.push(isImg(x.content_type)?'!['+x.filename+']('+u+')':'['+x.filename+' ('+fmtBytes(x.size)+')]('+u+')','')})}if(d.summary)L.push('---','','**Summary:** '+d.summary,'');return L.join('\\n')}
+function htmlOf(d){const e2=esc;const rows=d.messages.map(m=>{const t=new Date(m.created_at).toLocaleString();if(m.kind==='system')return '<p class="sys">'+e2(m.content)+'</p>';const atts=(m.attachments||[]).map(x=>{const u=location.origin+reportUrl(x);return isImg(x.content_type)?'<div><img src="'+u+'" style="max-width:320px;max-height:280px;border-radius:8px"></div>':'<div><a href="'+u+'">'+e2(x.filename)+' ('+fmtBytes(x.size)+')</a></div>'}).join('');return '<div class="msg"><div class="h"><b>'+e2(m.sender)+'</b> <span>'+roleOf(m)+'</span> <time>'+t+'</time></div><div class="c">'+e2(m.content)+'</div>'+atts+'</div>'}).join('');return '<!doctype html><html><head><meta charset="utf-8"><title>'+e2(d.title)+'</title><style>body{font:14px/1.5 -apple-system,Segoe UI,sans-serif;color:#111;max-width:760px;margin:32px auto;padding:0 20px}h1{margin:0 0 4px}.meta{color:#555;font-size:12px;margin-bottom:16px}hr{border:0;border-top:1px solid #ddd;margin:16px 0}.msg{margin:0 0 13px}.h{font-size:12px;color:#333}.h span{color:#888;text-transform:uppercase;font-size:10px;margin-left:4px}.h time{color:#999;margin-left:6px}.c{white-space:pre-wrap;margin-top:2px}.sys{color:#888;font-style:italic;text-align:center;font-size:12px;margin:8px 0}@media print{body{margin:0}}</style></head><body><h1>'+e2(d.title)+'</h1><div class="meta">Room '+e2(d.code)+' · '+e2(d.status)+' · Exported '+new Date().toLocaleString()+(d.objective?' · '+e2(d.objective):'')+'</div><hr>'+rows+(d.summary?'<hr><p><b>Summary:</b> '+e2(d.summary)+'</p>':'')+'</body></html>'}
 function printHtml(html){const f=document.createElement('iframe');f.setAttribute('aria-hidden','true');f.style.cssText='position:fixed;right:0;bottom:0;width:0;height:0;border:0';f.srcdoc=html;f.onload=()=>{try{f.contentWindow.focus();f.contentWindow.print()}catch(e){}setTimeout(()=>f.remove(),1000)};document.body.appendChild(f)}
 async function doExport(kind){try{const d=await fetchRoom();if(kind==='md'){dlFile('room-'+d.code+'.md',mdOf(d),'text/markdown');toast('Markdown downloaded')}else{printHtml(htmlOf(d));toast('Opening print dialog…')}}catch(e){toast(e.message)}}
 el('export').onclick=ev=>{ev.stopPropagation();const old=document.getElementById('exportMenu');if(old){old.remove();return}const m=document.createElement('div');m.id='exportMenu';const b=el('export').getBoundingClientRect();m.style.cssText='position:fixed;top:'+(b.bottom+6)+'px;left:'+b.left+'px;background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:5px;z-index:50;box-shadow:0 12px 40px rgba(0,0,0,.4);display:flex;flex-direction:column;gap:2px;min-width:160px';m.innerHTML='<button class="exi" data-k="md">Markdown (.md)</button><button class="exi" data-k="pdf">PDF (print)</button>';m.querySelectorAll('.exi').forEach(x=>{x.style.cssText='background:none;border:0;color:var(--text);text-align:left;padding:9px 11px;border-radius:7px;cursor:pointer;font:inherit;font-size:13px';x.onmouseenter=()=>x.style.background='var(--surface2)';x.onmouseleave=()=>x.style.background='none';x.onclick=()=>{m.remove();doExport(x.dataset.k)}});document.body.appendChild(m)};
@@ -1287,7 +1334,9 @@ function createAskCard(ask) {
     '<button type="button" class="attach-btn" aria-label="Attach a file to this reply" title="Attach a file to this reply">'+
     ${JSON.stringify(ICONS.clip)}+'</button>'+
     '<button type="button" class="ask-done">Done</button><button type="button" class="ask-send">Send</button></div>';
-  renderMessageText(card.querySelector('.ask-text'), ask.content);
+  const askText = card.querySelector('.ask-text');
+  renderMessageText(askText, ask.content);
+  askText.insertAdjacentHTML('afterend', attHtml(ask));
   const textarea = card.querySelector('textarea');
   const pendingBox = card.querySelector('.pending');
   const picker = card.querySelector('.ask-file');
@@ -1634,6 +1683,22 @@ function required(args, key) {
   return args[key];
 }
 
+async function uploadFiles(roomCode, name, attach) {
+  const attachPaths = attach == null || attach === true ? [] : [].concat(attach).filter((value) => typeof value === "string");
+  const attachments = [];
+  for (const filePath of attachPaths) {
+    const buffer = fs.readFileSync(filePath);
+    const filename = path.basename(filePath);
+    const contentType = isReportFilename(filename) ? REPORT_TYPE : ATTACH_EXT_TYPES[(filename.split(".").pop() || "").toLowerCase()];
+    if (!contentType) throw new Error(`Unsupported attachment type for ${filename}. Allowed extensions: ${["*.room-report.json", ...Object.keys(ATTACH_EXT_TYPES)].join(", ")}`);
+    if (buffer.length > ATTACH_MAX_BYTES) throw new Error(`${filename} is ${(buffer.length / (1024 * 1024)).toFixed(1)}MB; the limit is 10MB`);
+    const uploaded = await api("POST", `/api/rooms/${roomCode}/attachments`, { name, filename, content_type: contentType, data_base64: buffer.toString("base64") }, 60000);
+    attachments.push(uploaded.id);
+    console.log(`Uploaded ${filename} (${uploaded.content_type}, ${uploaded.size} bytes) as ${uploaded.id}.`);
+  }
+  return attachments;
+}
+
 async function main() {
   const command = process.argv[2];
   const args = argsOf(process.argv.slice(3));
@@ -1671,19 +1736,7 @@ async function main() {
   }
   if (command === "send") {
     const name = required(args, "name");
-    // --attach <path> (repeatable): upload each file first, then reference the ids in the message.
-    const attachPaths = args.attach == null || args.attach === true ? [] : [].concat(args.attach).filter((value) => typeof value === "string");
-    const attachments = [];
-    for (const filePath of attachPaths) {
-      const buffer = fs.readFileSync(filePath);
-      const filename = path.basename(filePath);
-      const contentType = ATTACH_EXT_TYPES[(filename.split(".").pop() || "").toLowerCase()];
-      if (!contentType) throw new Error(`Unsupported attachment type for ${filename}. Allowed extensions: ${Object.keys(ATTACH_EXT_TYPES).join(", ")}`);
-      if (buffer.length > ATTACH_MAX_BYTES) throw new Error(`${filename} is ${(buffer.length / (1024 * 1024)).toFixed(1)}MB; the limit is 10MB`);
-      const uploaded = await api("POST", `/api/rooms/${roomCode}/attachments`, { name, filename, content_type: contentType, data_base64: buffer.toString("base64") }, 60000);
-      attachments.push(uploaded.id);
-      console.log(`Uploaded ${filename} (${uploaded.content_type}, ${uploaded.size} bytes) as ${uploaded.id}.`);
-    }
+    const attachments = await uploadFiles(roomCode, name, args.attach);
     const message = args.message && args.message !== true ? String(args.message) : "";
     if (!message && !attachments.length) throw new Error("--message or --attach is required");
     const result = await api("POST", `/api/rooms/${roomCode}/messages`, { name, content: message, attachments });
@@ -1704,7 +1757,11 @@ async function main() {
     const positional = args._.slice(1).join(" ").trim();
     const message = args.message && args.message !== true ? String(args.message) : positional;
     if (!message) throw new Error("Usage: ask <room-code> --name <you> \"What do you need from the human?\" (or --message)");
-    const result = await api("POST", `/api/rooms/${roomCode}/ask`, { name, content: message });
+    const attachments = await uploadFiles(roomCode, name, args.attach);
+    const result = await api("POST", `/api/rooms/${roomCode}/ask`, { name, content: message, attachments });
+    if (attachments.length && result.message.attachments?.length !== attachments.length) {
+      throw new Error(`Ask #${result.ask.id} was posted, but the server did not attach all files. Update the server before retrying.`);
+    }
     console.log(`Asked #${result.ask.id} as ${result.message.sender}. ${viewerLine(result)} Keep listening: the answer arrives as a message marked [answer to your ask #${result.ask.id}]. Do not re-ask in the stream.`);
     return;
   }
