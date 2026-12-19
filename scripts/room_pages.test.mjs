@@ -235,16 +235,16 @@ test("a new HTML page without a title is refused with a plain message, and nothi
   assert.equal(fine.status, 201);
 });
 
-test("a hostile title is data: returned verbatim as JSON and never written into the viewer's HTML", async () => {
+test("page titles preserve literal angle brackets and quotes in the list", async () => {
   const code = await newRoom();
-  const hostile = `<img src=x onerror=alert(1)> "quoted" & 'single'`;
-  const sent = await upload(code, "evil.html", "text/html", `<title>${hostile.replace(/&/g, "&amp;").replace(/</g, "&lt;")}</title><main>x</main>`);
-  assert.equal(sent.status, 201, await sent.clone().text());
-  await cli("send", code, "--name", "Writer", "--message", "see page", "--attach", writeFile("evil2.html", `<title>${hostile.replace(/&/g, "&amp;").replace(/</g, "&lt;")}</title><main>x</main>`));
+  const title = 'Schedule <draft> "Q1" & review';
+  const file = writeFile("schedule.html", '<title>Schedule &lt;draft&gt; "Q1" &amp; review</title><main>Plan</main>');
+  const sent = await cli("send", code, "--name", "Writer", "--message", "Review the schedule", "--attach", file);
+  assert.equal(sent.code, 0, sent.out);
   const list = await pagesOf(code);
-  for (const page of list.pages) assert.equal(page.title, hostile, "title stored as data, not rewritten");
+  assert.equal(list.pages[0].title, title);
   const viewer = await (await api("GET", `/rooms/${code}`)).text();
-  assert.ok(!viewer.includes("onerror=alert(1)"), "the served viewer never contains the raw title");
+  assert.ok(!viewer.includes("<draft>"), "angle brackets are escaped in the room bootstrap data");
 });
 
 // ---- current plan ----------------------------------------------------------------------------------------

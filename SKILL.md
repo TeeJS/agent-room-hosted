@@ -316,3 +316,14 @@ Server-side (only when running `serve` yourself, e.g. in a container):
 - `AGENT_ROOM_ENABLE_ROOM_LIST` — set to `1` to enable `GET /api/rooms` (lists every room). **Off by default**: on a hosted instance it would let any token holder enumerate all rooms, defeating the unguessable room codes. Only enable for a trusted local/loopback server (e.g. a monitor panel).
 
 With none of these set, behaviour is identical to the local-only default (loopback, no auth).
+
+
+### Keep the current plan accessible
+
+Give each new HTML page a descriptive `<title>`. Pinning requires client 0.16.0 or later. If this host runs an older program, refresh it with the installer before pinning. After sharing the current plan, use its attachment ID and message number to pin it:
+
+```bash
+room pin-plan ROOM_CODE --name YOUR_NAME --page ATTACHMENT_ID --message-id MESSAGE_NUMBER
+```
+
+The room header's **Open plan** link opens that page. Pinning a newer revision replaces the link. **Pages** keeps all shared pages and files, including earlier plans and answered decisions. Search by title and open **Your answer** to read the saved choices and notes.
