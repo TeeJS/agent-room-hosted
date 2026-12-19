@@ -527,6 +527,47 @@ test("report images resolve only within the room where the image was uploaded", 
   assert.ok((await page.text()).includes("/api/rooms/" + source + "/attachments/" + image.id));
 });
 
+test("HTML decisions preview without answering and confirm once against the original ask", async () => {
+  const room = await (await api("POST", "/api/rooms", { title: "Decision review", name: "Chair" })).json();
+  const base = "/api/rooms/" + room.code;
+  const source = '<title>Review timing</title><form data-room-decisions><fieldset><legend>Timing?</legend>' +
+    '<label><input type="radio" name="time" value="now">Start now</label></fieldset>' +
+    '<textarea name="notes"></textarea><button type="submit">Review choices</button></form>';
+  const file = path.join(home, "timing.html");
+  fs.writeFileSync(file, source);
+  const sent = await cli("ask",room.code,"--name","Writer","--message","What timing?","--attach",file);
+  assert.equal(sent.code, 0, sent.out);
+  const state = await (await api("GET", base)).json();
+  const ask = state.asks[0];
+  const [page] = ask.attachments;
+  assert.equal(page.title, "Review timing");
+  const url = base + "/attachments/" + page.id;
+  const raw = await api("GET",url);
+  assert.match(raw.headers.get("content-type"), /^text\/plain/);
+  assert.equal(await raw.text(), source);
+  const wrapper = await api("GET",url + "?page=1&ask=" + ask.id);
+  assert.match(await wrapper.text(), /Confirm and send/);
+  const frame = await api("GET",url + "?frame=1");
+  assert.match(frame.headers.get("content-security-policy"), /sandbox allow-scripts allow-forms/);
+  assert.match(await frame.text(), /data-room-decisions/);
+  const endpoint = base + "/asks/" + ask.id;
+  const body = {page_id:page.id, choices:[["now"]], notes:"Next sprint"};
+  assert.equal((await api("POST", endpoint + "/review", {...body,choices:[[]]})).status,400);
+  const preview = await api("POST", endpoint + "/review", body);
+  assert.equal(preview.status,200);
+  assert.match((await preview.json()).answer,/Timing\? .*Start now/);
+  assert.equal((await (await api("GET",base)).json()).asks.length,1);
+  const another = await (await api("POST",base+"/ask",{name:"Writer",content:"Separate question"})).json();
+  assert.equal((await api("POST",base+"/asks/"+another.ask.id+"/answer",body)).status,400);
+  const confirmed = await api("POST",endpoint+"/answer",body);
+  assert.equal(confirmed.status,200);
+  const reply = await confirmed.json();
+  assert.equal(reply.message.kind,"human");
+  assert.equal(reply.ask.answer_message_id,reply.message.id);
+  assert.deepEqual(reply.message.page_decision,{page_id:page.id,choices:[["now"]],notes:"Next sprint"});
+  assert.equal((await api("POST",endpoint+"/answer",body)).status,409);
+});
+
 test("TXT and Markdown attachments open as plain text while PDFs download", async () => {
   const { code } = await securedRoom("attachment-disposition");
   const files = [

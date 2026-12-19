@@ -23,6 +23,11 @@ on:
     paths:
       - scripts/agent_room.mjs
       - scripts/room_report.mjs
+      - scripts/html*.mjs
+      - scripts/vendor/**
+      - examples/**
+      - skill/diagrams/**
+      - scripts/room_page_templates.test.mjs
       - .github/workflows/exe.yml
   workflow_dispatch:
     inputs:
@@ -57,7 +62,7 @@ jobs:
       - name: Tests
         shell: pwsh
         run: |
-          node --test scripts/agent_room.test.mjs
+          node --test
           if ($LASTEXITCODE -ne 0) { throw 'tests failed' }
       - name: Tag must match VERSION
         if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false)

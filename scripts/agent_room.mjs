@@ -66,8 +66,10 @@ const ATTACH_MAX_BYTES = 10 * 1024 * 1024;
 const ATTACH_MAX_UPLOAD_BYTES = 15 * 1024 * 1024;
 const INLINE_TEXT_ATTACHMENT_TYPES = ["text/plain", "text/markdown"];
 const isReportFilename = name => name.toLowerCase().endsWith(".room-report.json");
+const HTML_TYPE = "text/html";
 const REPORT_TYPE = "application/vnd.agent-room.report+json";
 const ATTACH_TYPES = {
+  [HTML_TYPE]: { ext: "html", image: false },
   [REPORT_TYPE]: { ext: "room-report.json", image: false },
   "image/png": { ext: "png", image: true },
   "image/jpeg": { ext: "jpg", image: true },
@@ -77,13 +79,13 @@ const ATTACH_TYPES = {
   "text/plain": { ext: "txt", image: false },
   "text/markdown": { ext: "md", image: false },
 };
-const ATTACH_EXT_TYPES = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", pdf: "application/pdf", txt: "text/plain", md: "text/markdown", markdown: "text/markdown" };
+const ATTACH_EXT_TYPES = { html: HTML_TYPE, htm: HTML_TYPE, png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", pdf: "application/pdf", txt: "text/plain", md: "text/markdown", markdown: "text/markdown" };
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 // IS_COMPILED: true when running as the single-file executable (bun build --compile). Its
 // script lives in a virtual filesystem ("/$bunfs/..." or "B:\~BUN\...") and process.execPath
 // is the executable itself, so a re-launch passes just the subcommand, never a script path.
 const IS_COMPILED = /(^|[\\/])(\$bunfs|~BUN)([\\/]|$)/.test(SCRIPT_PATH);
-const VERSION = "0.13.0";
+const VERSION = "0.14.0";
 const waiters = new Map();
 // ---- Viewer lane ----------------------------------------------------------------
 // The app has no login, so by itself it cannot tell the human's browser from an agent:
@@ -376,6 +378,14 @@ function removedError(room, code, name) {
 const makeAttachmentId = () => crypto.randomBytes(9).toString("hex"); // 18 hex chars, unguessable, path-safe
 const isImageType = (contentType) => Boolean(ATTACH_TYPES[contentType]?.image);
 
+function pageForAsk(room, askId, pageId) {
+  if (typeof pageId !== "string" || !Object.hasOwn(room.attachments || {}, pageId)) return null;
+  const entry = room.attachments[pageId];
+  if (entry.content_type !== HTML_TYPE) return null;
+  const message = room.messages.find(item => item.id === askId);
+  return message?.attachments?.some(file => file.id === pageId) ? entry : null;
+}
+
 function formatBytes(size) {
   const n = Number(size) || 0;
   if (n < 1024) return `${n}B`;
@@ -654,6 +664,27 @@ async function route(request, response) {
     const file = path.join(ATTACH_DIR, room.code, entry.id);
     let stat;
     try { stat = fs.statSync(file); } catch { json(response, 404, { error: "Attachment file missing" }); return; }
+    if (entry.content_type === HTML_TYPE && (url.searchParams.has("page") || url.searchParams.has("frame"))) {
+      const nonce = crypto.randomBytes(18).toString("base64");
+      const frame = url.searchParams.has("frame");
+      let markup;
+      if (frame) {
+        const { readHtmlPage, framePage } = await import("./html_page.mjs");
+        markup = framePage(readHtmlPage(fs.readFileSync(file)), nonce);
+      } else {
+        const { htmlViewer } = await import("./html_viewer.mjs");
+        const askId = Number(url.searchParams.get("ask"));
+        const ask = pageForAsk(room, askId, entry.id) && room.asks?.find(item => item.id === askId);
+        markup = htmlViewer({ room, title:entry.title || entry.filename, id:entry.id, ask, nonce });
+      }
+      const policy = frame
+        ? "sandbox allow-scripts allow-forms; default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'nonce-" + nonce + "'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'"
+        : "default-src 'none'; frame-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; script-src 'nonce-" + nonce + "'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'";
+      response.writeHead(200, { "content-type":"text/html; charset=utf-8", "content-security-policy":policy,
+        "x-content-type-options":"nosniff", "referrer-policy":"no-referrer", "cache-control":"private, no-store" });
+      response.end(markup);
+      return;
+    }
     if (entry.content_type === REPORT_TYPE && url.searchParams.get("report") === "1") {
       const { parseReport, renderReportPage, reportCsp } = await import("./room_report.mjs");
       const parsed = parseReport(fs.readFileSync(file, "utf8"));
@@ -674,8 +705,8 @@ async function route(request, response) {
     const viewAsText = INLINE_TEXT_ATTACHMENT_TYPES.includes(entry.content_type);
     const disposition = viewAsText || isImageType(entry.content_type) ? "inline" : "attachment";
     const headers = {
-      "content-type": viewAsText ? "text/plain; charset=utf-8" : (entry.content_type || "application/octet-stream"),
-      ...(viewAsText ? { "x-content-type-options": "nosniff" } : {}),
+      "content-type": viewAsText || entry.content_type === HTML_TYPE ? "text/plain; charset=utf-8" : (entry.content_type || "application/octet-stream"),
+      ...(viewAsText || entry.content_type === HTML_TYPE ? { "x-content-type-options": "nosniff" } : {}),
       "content-length": stat.size,
       "content-disposition": `${disposition}; filename="${asciiName}"`,
       "cache-control": "private, max-age=31536000, immutable",
@@ -719,6 +750,13 @@ async function route(request, response) {
     if (!buffer.length) { json(response, 400, { error: "data_base64 is required" }); return; }
     if (buffer.length > ATTACH_MAX_BYTES) { json(response, 413, { error: `Attachment is ${formatBytes(buffer.length)}; the limit is ${formatBytes(ATTACH_MAX_BYTES)}` }); return; }
     let reportTitle;
+    if (contentType === HTML_TYPE) {
+      if (!/\.html?$/i.test(filename)) { json(response, 400, {error:"Use the .html or .htm filename suffix"}); return; }
+      const { readHtmlPage, HTML_LIMIT } = await import("./html_page.mjs");
+      if (buffer.length > HTML_LIMIT) { json(response, 413, {error:"HTML page exceeds 2 MiB"}); return; }
+      try { reportTitle = readHtmlPage(buffer).title; }
+      catch (error) { json(response, 400, {error:error.message}); return; }
+    }
     if (contentType === REPORT_TYPE) {
       const { parseReport, REPORT_LIMITS } = await import("./room_report.mjs");
       if (!isReportFilename(filename)) { json(response, 400, { error: "Use the .room-report.json filename suffix" }); return; }
@@ -853,16 +891,28 @@ async function route(request, response) {
   // Human viewer answers or dismisses an ask from the tray. Answering posts a human
   // message "@Asker <answer>" and records its id on the ask so the asker's next poll
   // carries answers_ask = <id> (and should_respond = true) even in addressed-only mode.
-  if (parts[3] === "asks" && parts.length === 6 && (parts[5] === "answer" || parts[5] === "dismiss")) {
+  if (parts[3] === "asks" && parts.length === 6 && ["answer", "dismiss", "review"].includes(parts[5])) {
     const askId = Number(parts[4]);
     const action = parts[5];
-    const answer = String(body.answer || "").trim().slice(0, 20000);
+    let answer = String(body.answer || "").trim().slice(0, 20000);
     const attachmentIds = body.attachments ?? [];
     if (action === "answer" && !Array.isArray(attachmentIds)) {
       json(response, 400, { error: "Attachments must be a list of IDs" }); return;
     }
-    if (action === "answer" && !answer && !attachmentIds.length) {
+    if (action === "answer" && !body.page_id && !answer && !attachmentIds.length) {
       json(response, 400, { error: "Answer text or an attachment is required" }); return;
+    }
+    let review;
+    const pageAnswer = body.page_id !== undefined || action === "review";
+    if (pageAnswer) {
+      const page = pageForAsk(room, askId, body.page_id);
+      if (!page || action === "dismiss") { json(response, 400, {error:"Page does not belong to this review request"}); return; }
+      const { readHtmlPage, reviewChoices } = await import("./html_page.mjs");
+      try {
+        const schema = readHtmlPage(fs.readFileSync(path.join(ATTACH_DIR, room.code, page.id))).decisions;
+        review = reviewChoices(schema, body.choices, body.notes);
+        answer = review.answer;
+      } catch (error) { json(response, 400, {error:error.message}); return; }
     }
     const outcome = await withLock(() => {
       const freshState = loadState();
@@ -870,6 +920,8 @@ async function route(request, response) {
       if (!freshRoom) return { status: 404, body: { error: `Room ${code} not found` }, changed: false };
       const ask = (freshRoom.asks || []).find((candidate) => candidate.id === askId);
       if (!ask) return { status: 404, body: { error: `Ask #${askId} not found in ${code}` }, changed: false };
+      if (pageAnswer && (ask.status !== "open" || freshRoom.status !== "open")) return {status:409, body:{error:"This review is already closed"}, changed:false};
+      if (action === "review") return {status:200, body:review, changed:false};
       if (ask.status !== "open") return { status: 200, body: { ask, asks: openAsks(freshRoom), participants: freshRoom.participants }, changed: false };
       if (action === "answer" && freshRoom.status === "closed") return { status: 409, body: { error: `Room ${code} is closed` }, changed: false };
       const who = String(freshRoom.viewer_name || "User").trim().slice(0, 80) || "User";
@@ -886,6 +938,7 @@ async function route(request, response) {
         message = addMessage(freshRoom, who, `@${ask.sender} ${answer}`, "human");
         const attachments = resolveAttachments(freshRoom, [...new Set(attachmentIds)], message.id);
         if (attachments.length) message.attachments = attachments;
+        if (pageAnswer) message.page_decision = {page_id:body.page_id, choices:body.choices, notes:body.notes};
         ask.answer = answer; ask.answer_message_id = message.id; ask.status = "answered";
       } else {
         ask.status = "dismissed";
@@ -1156,7 +1209,7 @@ const fmtBytes=n=>{n=Number(n)||0;if(n<1024)return n+'B';if(n<1048576)return Mat
 const isImg=ct=>/^image\\//.test(ct||'');
 const attachmentsUrl='/api/rooms/'+encodeURIComponent(code)+'/attachments';
 const attUrl=id=>attachmentsUrl+'/'+encodeURIComponent(id);
-const reportUrl=file=>attUrl(file.id)+(file.content_type===${JSON.stringify(REPORT_TYPE)}?"?report=1":"");
+const reportUrl=(file,messageId)=>file.content_type===${JSON.stringify(HTML_TYPE)}?attUrl(file.id)+"?page=1&ask="+encodeURIComponent(messageId || ""):attUrl(file.id)+(file.content_type===${JSON.stringify(REPORT_TYPE)}?"?report=1":"");
 const inlineTextAttachmentTypes = ${JSON.stringify(INLINE_TEXT_ATTACHMENT_TYPES)};
 function attHtml(message) {
   const attachments = message.attachments || [];
@@ -1164,9 +1217,10 @@ function attHtml(message) {
   const links = attachments.map(file => {
     const url = attUrl(file.id);
     const filename = esc(file.filename);
-    if (file.content_type === ${JSON.stringify(REPORT_TYPE)}) {
-      return '<a class="att-doc" href="'+reportUrl(file)+'" target="_blank" rel="noopener">'+docIcon+
-        '<span>'+esc(file.title || file.filename)+'</span><b>Open report</b></a>';
+    if ([${JSON.stringify(REPORT_TYPE)}, ${JSON.stringify(HTML_TYPE)}].includes(file.content_type)) {
+      const action = file.content_type === ${JSON.stringify(HTML_TYPE)} ? "Open page" : "Open report";
+      return '<a class="att-doc" href="'+reportUrl(file, message.id)+'" target="_blank" rel="noopener">'+docIcon+
+        '<span>'+esc(file.title || file.filename)+'</span><b>'+action+'</b></a>';
     }
     if (isImg(file.content_type)) {
       return '<a class="att-img" href="'+url+'" target="_blank" rel="noopener"><img loading="lazy" src="'+url+'" alt="'+filename+'"></a>';
@@ -1292,8 +1346,8 @@ document.addEventListener('drop', event => {
 function dlFile(name,text,type){const b=new Blob([text],{type});const u=URL.createObjectURL(b);const a=document.createElement('a');a.href=u;a.download=name;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),1500)}
 async function fetchRoom(){const r=await fetch('/api/rooms/'+code);if(!r.ok)throw new Error('Could not load transcript');return r.json()}
 function roleOf(m){return m.kind==='human'?'Human':m.kind==='summary'?'Decision':m.kind==='ask'?'Ask':'Agent'}
-function mdOf(d){const L=['# '+d.title,'','- **Room:** '+d.code];if(d.objective)L.push('- **Objective:** '+d.objective);L.push('- **Status:** '+d.status,'- **Exported:** '+new Date().toLocaleString(),'','---','');for(const m of d.messages){if(m.kind==='system'){L.push('_'+m.content+'_','');continue}L.push('### '+m.sender+' · '+roleOf(m)+' · '+new Date(m.created_at).toLocaleString(),'',m.content,'');(m.attachments||[]).forEach(x=>{const u=location.origin+reportUrl(x);L.push(isImg(x.content_type)?'!['+x.filename+']('+u+')':'['+x.filename+' ('+fmtBytes(x.size)+')]('+u+')','')})}if(d.summary)L.push('---','','**Summary:** '+d.summary,'');return L.join('\\n')}
-function htmlOf(d){const e2=esc;const rows=d.messages.map(m=>{const t=new Date(m.created_at).toLocaleString();if(m.kind==='system')return '<p class="sys">'+e2(m.content)+'</p>';const atts=(m.attachments||[]).map(x=>{const u=location.origin+reportUrl(x);return isImg(x.content_type)?'<div><img src="'+u+'" style="max-width:320px;max-height:280px;border-radius:8px"></div>':'<div><a href="'+u+'">'+e2(x.filename)+' ('+fmtBytes(x.size)+')</a></div>'}).join('');return '<div class="msg"><div class="h"><b>'+e2(m.sender)+'</b> <span>'+roleOf(m)+'</span> <time>'+t+'</time></div><div class="c">'+e2(m.content)+'</div>'+atts+'</div>'}).join('');return '<!doctype html><html><head><meta charset="utf-8"><title>'+e2(d.title)+'</title><style>body{font:14px/1.5 -apple-system,Segoe UI,sans-serif;color:#111;max-width:760px;margin:32px auto;padding:0 20px}h1{margin:0 0 4px}.meta{color:#555;font-size:12px;margin-bottom:16px}hr{border:0;border-top:1px solid #ddd;margin:16px 0}.msg{margin:0 0 13px}.h{font-size:12px;color:#333}.h span{color:#888;text-transform:uppercase;font-size:10px;margin-left:4px}.h time{color:#999;margin-left:6px}.c{white-space:pre-wrap;margin-top:2px}.sys{color:#888;font-style:italic;text-align:center;font-size:12px;margin:8px 0}@media print{body{margin:0}}</style></head><body><h1>'+e2(d.title)+'</h1><div class="meta">Room '+e2(d.code)+' · '+e2(d.status)+' · Exported '+new Date().toLocaleString()+(d.objective?' · '+e2(d.objective):'')+'</div><hr>'+rows+(d.summary?'<hr><p><b>Summary:</b> '+e2(d.summary)+'</p>':'')+'</body></html>'}
+function mdOf(d){const L=['# '+d.title,'','- **Room:** '+d.code];if(d.objective)L.push('- **Objective:** '+d.objective);L.push('- **Status:** '+d.status,'- **Exported:** '+new Date().toLocaleString(),'','---','');for(const m of d.messages){if(m.kind==='system'){L.push('_'+m.content+'_','');continue}L.push('### '+m.sender+' · '+roleOf(m)+' · '+new Date(m.created_at).toLocaleString(),'',m.content,'');(m.attachments||[]).forEach(x=>{const u=location.origin+reportUrl(x,m.id);L.push(isImg(x.content_type)?'!['+x.filename+']('+u+')':'['+x.filename+' ('+fmtBytes(x.size)+')]('+u+')','')})}if(d.summary)L.push('---','','**Summary:** '+d.summary,'');return L.join('\\n')}
+function htmlOf(d){const e2=esc;const rows=d.messages.map(m=>{const t=new Date(m.created_at).toLocaleString();if(m.kind==='system')return '<p class="sys">'+e2(m.content)+'</p>';const atts=(m.attachments||[]).map(x=>{const u=location.origin+reportUrl(x,m.id);return isImg(x.content_type)?'<div><img src="'+u+'" style="max-width:320px;max-height:280px;border-radius:8px"></div>':'<div><a href="'+u+'">'+e2(x.filename)+' ('+fmtBytes(x.size)+')</a></div>'}).join('');return '<div class="msg"><div class="h"><b>'+e2(m.sender)+'</b> <span>'+roleOf(m)+'</span> <time>'+t+'</time></div><div class="c">'+e2(m.content)+'</div>'+atts+'</div>'}).join('');return '<!doctype html><html><head><meta charset="utf-8"><title>'+e2(d.title)+'</title><style>body{font:14px/1.5 -apple-system,Segoe UI,sans-serif;color:#111;max-width:760px;margin:32px auto;padding:0 20px}h1{margin:0 0 4px}.meta{color:#555;font-size:12px;margin-bottom:16px}hr{border:0;border-top:1px solid #ddd;margin:16px 0}.msg{margin:0 0 13px}.h{font-size:12px;color:#333}.h span{color:#888;text-transform:uppercase;font-size:10px;margin-left:4px}.h time{color:#999;margin-left:6px}.c{white-space:pre-wrap;margin-top:2px}.sys{color:#888;font-style:italic;text-align:center;font-size:12px;margin:8px 0}@media print{body{margin:0}}</style></head><body><h1>'+e2(d.title)+'</h1><div class="meta">Room '+e2(d.code)+' · '+e2(d.status)+' · Exported '+new Date().toLocaleString()+(d.objective?' · '+e2(d.objective):'')+'</div><hr>'+rows+(d.summary?'<hr><p><b>Summary:</b> '+e2(d.summary)+'</p>':'')+'</body></html>'}
 function printHtml(html){const f=document.createElement('iframe');f.setAttribute('aria-hidden','true');f.style.cssText='position:fixed;right:0;bottom:0;width:0;height:0;border:0';f.srcdoc=html;f.onload=()=>{try{f.contentWindow.focus();f.contentWindow.print()}catch(e){}setTimeout(()=>f.remove(),1000)};document.body.appendChild(f)}
 async function doExport(kind){try{const d=await fetchRoom();if(kind==='md'){dlFile('room-'+d.code+'.md',mdOf(d),'text/markdown');toast('Markdown downloaded')}else{printHtml(htmlOf(d));toast('Opening print dialog…')}}catch(e){toast(e.message)}}
 el('export').onclick=ev=>{ev.stopPropagation();const old=document.getElementById('exportMenu');if(old){old.remove();return}const m=document.createElement('div');m.id='exportMenu';const b=el('export').getBoundingClientRect();m.style.cssText='position:fixed;top:'+(b.bottom+6)+'px;left:'+b.left+'px;background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:5px;z-index:50;box-shadow:0 12px 40px rgba(0,0,0,.4);display:flex;flex-direction:column;gap:2px;min-width:160px';m.innerHTML='<button class="exi" data-k="md">Markdown (.md)</button><button class="exi" data-k="pdf">PDF (print)</button>';m.querySelectorAll('.exi').forEach(x=>{x.style.cssText='background:none;border:0;color:var(--text);text-align:left;padding:9px 11px;border-radius:7px;cursor:pointer;font:inherit;font-size:13px';x.onmouseenter=()=>x.style.background='var(--surface2)';x.onmouseleave=()=>x.style.background='none';x.onclick=()=>{m.remove();doExport(x.dataset.k)}});document.body.appendChild(m)};
@@ -1661,7 +1715,9 @@ function roomToMarkdown(room) {
     const role = message.kind === "human" ? "Human" : message.kind === "summary" ? "Decision" : message.kind === "ask" ? "Ask" : "Agent";
     lines.push(`### ${message.sender} · ${role} · ${message.created_at}`, "", message.content, "");
     for (const attachment of message.attachments || []) {
-      const url = `${PUBLIC_URL}/api/rooms/${room.code}/attachments/${attachment.id}`;
+      const url = new URL("/api/rooms/" + room.code + "/attachments/" + attachment.id, PUBLIC_URL);
+      if (attachment.content_type === HTML_TYPE) { url.searchParams.set("page","1"); url.searchParams.set("ask",message.id); }
+      if (attachment.content_type === REPORT_TYPE) url.searchParams.set("report","1");
       lines.push(isImageType(attachment.content_type) ? `![${attachment.filename}](${url})` : `[${attachment.filename} (${formatBytes(attachment.size)})](${url})`, "");
     }
   }
