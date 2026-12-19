@@ -35,6 +35,7 @@ on:
       - skill/diagrams/**
       - scripts/room_page_templates.test.mjs
       - scripts/room_pages.test.mjs
+      - scripts/room_objective.test.mjs
       - .github/workflows/exe.yml
   workflow_dispatch:
     inputs:

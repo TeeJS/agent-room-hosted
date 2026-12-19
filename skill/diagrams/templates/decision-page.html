@@ -8,9 +8,9 @@
   AGENT ROOM DECISION PAGE (template)
 
   Copy this file, then replace every "REPLACE" text. Keep the structure:
-    1. Decisions first (the form). The human answers these before anything else.
-    2. A short summary of what changed or what you recommend.
-    3. Detail behind tabs (diagram, options, risks, evidence).
+    1. Show the task-specific chart before the decision form on desktop and phone.
+    2. Ask the questions and summarize the recommendation.
+    3. Detail behind tabs (options, risks, evidence).
 
   DIAGRAMS ON PHONES: draw the diagram twice, a wide one (class="wide") and a stacked one
   (class="narrow"), with different ids. The CSS below shows one at a time. Keep it to about 5 boxes.
@@ -94,13 +94,13 @@
     border-bottom: 4px solid transparent; margin-bottom: -2px;
   }
   .panels > section { display: none; }
-  #t1:checked ~ .tablist label[for=t1], #t2:checked ~ .tablist label[for=t2], #t3:checked ~ .tablist label[for=t3] {
+  #t2:checked ~ .tablist label[for=t2], #t3:checked ~ .tablist label[for=t3] {
     color: var(--ink); border-bottom-color: var(--accent);
   }
-  #t1:focus-visible ~ .tablist label[for=t1], #t2:focus-visible ~ .tablist label[for=t2], #t3:focus-visible ~ .tablist label[for=t3] {
+  #t2:focus-visible ~ .tablist label[for=t2], #t3:focus-visible ~ .tablist label[for=t3] {
     outline: 3px solid var(--focus); outline-offset: 2px;
   }
-  #t1:checked ~ .panels #p1, #t2:checked ~ .panels #p2, #t3:checked ~ .panels #p3 { display: block; }
+  #t2:checked ~ .panels #p2, #t3:checked ~ .panels #p3 { display: block; }
 
   .diagram { overflow-x: auto; margin: 0 0 12px; }
   .diagram svg { display: block; width: 100%; height: auto; }
@@ -129,8 +129,49 @@
 </header>
 
 <main>
+<section class="card" id="plan-chart"><h2>REPLACE: what the chart shows</h2>
+        <div class="diagram">
+          <svg class="wide" viewBox="0 0 640 170" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="dg-title dg-desc">
+            <title id="dg-title">REPLACE: diagram title</title>
+            <desc id="dg-desc">REPLACE: one sentence saying what the diagram shows.</desc>
+            <defs>
+              <marker id="ar" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon class="d-arrow" points="0 0, 8 3, 0 6"/></marker>
+            </defs>
+            <line class="d-line" x1="170" y1="85" x2="238" y2="85" marker-end="url(#ar)"/>
+            <line class="d-line" x1="402" y1="85" x2="468" y2="85" marker-end="url(#ar)"/>
+            <rect class="d-node" x="20" y="50" width="150" height="70" rx="10"/>
+            <text class="d-text" x="95" y="82" text-anchor="middle">REPLACE: start</text>
+            <text class="d-sub" x="95" y="102" text-anchor="middle">where it is now</text>
+            <rect class="d-focus" x="240" y="50" width="160" height="70" rx="10"/>
+            <text class="d-text" x="320" y="82" text-anchor="middle">REPLACE: the change</text>
+            <text class="d-sub" x="320" y="102" text-anchor="middle">what you decide on</text>
+            <rect class="d-node" x="470" y="50" width="150" height="70" rx="10"/>
+            <text class="d-text" x="545" y="82" text-anchor="middle">REPLACE: result</text>
+            <text class="d-sub" x="545" y="102" text-anchor="middle">what you get</text>
+          </svg>
+          <svg class="narrow" viewBox="0 0 320 300" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="dgn-title dgn-desc">
+  <title id="dgn-title">REPLACE: same diagram title</title>
+  <desc id="dgn-desc">REPLACE: same sentence as the wide diagram.</desc>
+  <defs>
+    <marker id="arn" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon class="d-arrow" points="0 0, 8 3, 0 6"/></marker>
+  </defs>
+  <line class="d-line" x1="160" y1="66" x2="160" y2="94" marker-end="url(#arn)"/>
+  <line class="d-line" x1="160" y1="152" x2="160" y2="180" marker-end="url(#arn)"/>
+  <rect class="d-node" x="30" y="10" width="260" height="56" rx="10"/>
+    <text class="d-text" x="160" y="36" text-anchor="middle">REPLACE: start</text>
+    <text class="d-sub" x="160" y="54" text-anchor="middle">where it is now</text>
+  <rect class="d-focus" x="30" y="96" width="260" height="56" rx="10"/>
+    <text class="d-text" x="160" y="122" text-anchor="middle">REPLACE: the change</text>
+    <text class="d-sub" x="160" y="140" text-anchor="middle">what you decide on</text>
+  <rect class="d-node" x="30" y="182" width="260" height="56" rx="10"/>
+    <text class="d-text" x="160" y="208" text-anchor="middle">REPLACE: result</text>
+    <text class="d-sub" x="160" y="226" text-anchor="middle">what you get</text>
+</svg>
+        </div>
+        <p class="hint">REPLACE: one sentence to read the diagram.</p>
+</section>
 
-<!-- 1. DECISIONS FIRST -->
+<!-- Questions follow the visible chart. -->
 <section class="card act" id="decisions" aria-labelledby="decisions-h">
   <h2 id="decisions-h"><span class="badge need">NEEDS YOU</span> REPLACE: 3 decisions</h2>
   <form data-room-decisions>
@@ -177,57 +218,15 @@
 <section class="card" id="detail" aria-labelledby="detail-h">
   <h2 id="detail-h">Detail (optional reading)</h2>
   <div class="tabs">
-    <input type="radio" name="tab" id="t1" checked>
-    <input type="radio" name="tab" id="t2">
+    <input type="radio" name="tab" id="t2" checked>
     <input type="radio" name="tab" id="t3">
     <div class="tablist">
-      <label for="t1">Diagram</label>
       <label for="t2">Options</label>
       <label for="t3">Risks</label>
     </div>
     <div class="panels">
 
-      <section id="p1">
-        <div class="diagram">
-          <svg class="wide" viewBox="0 0 640 170" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="dg-title dg-desc">
-            <title id="dg-title">REPLACE: diagram title</title>
-            <desc id="dg-desc">REPLACE: one sentence saying what the diagram shows.</desc>
-            <defs>
-              <marker id="ar" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon class="d-arrow" points="0 0, 8 3, 0 6"/></marker>
-            </defs>
-            <line class="d-line" x1="170" y1="85" x2="238" y2="85" marker-end="url(#ar)"/>
-            <line class="d-line" x1="402" y1="85" x2="468" y2="85" marker-end="url(#ar)"/>
-            <rect class="d-node" x="20" y="50" width="150" height="70" rx="10"/>
-            <text class="d-text" x="95" y="82" text-anchor="middle">REPLACE: start</text>
-            <text class="d-sub" x="95" y="102" text-anchor="middle">where it is now</text>
-            <rect class="d-focus" x="240" y="50" width="160" height="70" rx="10"/>
-            <text class="d-text" x="320" y="82" text-anchor="middle">REPLACE: the change</text>
-            <text class="d-sub" x="320" y="102" text-anchor="middle">what you decide on</text>
-            <rect class="d-node" x="470" y="50" width="150" height="70" rx="10"/>
-            <text class="d-text" x="545" y="82" text-anchor="middle">REPLACE: result</text>
-            <text class="d-sub" x="545" y="102" text-anchor="middle">what you get</text>
-          </svg>
-          <svg class="narrow" viewBox="0 0 320 300" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="dgn-title dgn-desc">
-  <title id="dgn-title">REPLACE: same diagram title</title>
-  <desc id="dgn-desc">REPLACE: same sentence as the wide diagram.</desc>
-  <defs>
-    <marker id="arn" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon class="d-arrow" points="0 0, 8 3, 0 6"/></marker>
-  </defs>
-  <line class="d-line" x1="160" y1="66" x2="160" y2="94" marker-end="url(#arn)"/>
-  <line class="d-line" x1="160" y1="152" x2="160" y2="180" marker-end="url(#arn)"/>
-  <rect class="d-node" x="30" y="10" width="260" height="56" rx="10"/>
-    <text class="d-text" x="160" y="36" text-anchor="middle">REPLACE: start</text>
-    <text class="d-sub" x="160" y="54" text-anchor="middle">where it is now</text>
-  <rect class="d-focus" x="30" y="96" width="260" height="56" rx="10"/>
-    <text class="d-text" x="160" y="122" text-anchor="middle">REPLACE: the change</text>
-    <text class="d-sub" x="160" y="140" text-anchor="middle">what you decide on</text>
-  <rect class="d-node" x="30" y="182" width="260" height="56" rx="10"/>
-    <text class="d-text" x="160" y="208" text-anchor="middle">REPLACE: result</text>
-    <text class="d-sub" x="160" y="226" text-anchor="middle">what you get</text>
-</svg>
-        </div>
-        <p class="hint">REPLACE: one sentence to read the diagram.</p>
-      </section>
+
 
       <section id="p2">
         <table>
