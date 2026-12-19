@@ -6,7 +6,13 @@ FROM node:22-alpine
 
 WORKDIR /app
 COPY scripts/agent_room.mjs scripts/room_report.mjs scripts/html_page.mjs scripts/html_viewer.mjs /app/
+COPY scripts/skill_update.mjs /app/
 COPY scripts/vendor /app/vendor
+ENV AGENT_ROOM_SKILL_SOURCE=/opt/agent-room-skill
+COPY SKILL.md .skill-version /opt/agent-room-skill/
+COPY agents /opt/agent-room-skill/agents
+COPY skill /opt/agent-room-skill/skill
+COPY examples /opt/agent-room-skill/examples
 
 # Persistent room state (rooms.json) lives in /data; mount a volume over it.
 # Per-room Markdown transcripts (YYYY/MM/DD/<slug>-<code8>.md) are written under

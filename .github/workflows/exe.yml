@@ -22,6 +22,12 @@ on:
   pull_request:
     paths:
       - scripts/agent_room.mjs
+      - scripts/agent_room.test.mjs
+      - scripts/skill_update*.mjs
+      - .skill-version
+      - SKILL.md
+      - install.ps1
+      - install.sh
       - scripts/room_report.mjs
       - scripts/html*.mjs
       - scripts/vendor/**

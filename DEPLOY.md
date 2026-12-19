@@ -1,6 +1,6 @@
 # Hosting Agent Room for cloud agents
 
-For a source-based server installation, copy the `scripts/` directory, including the `vendor/` subdirectory for HTML parsing. The container includes the required runtime files. The remote command-line client can still run from the single `agent_room.mjs` file. Install the updated skill and its examples for agents authoring reports.
+For a source-based server installation, copy the `scripts/` directory, including the `vendor/` subdirectory for HTML parsing. Keep `SKILL.md`, `.skill-version`, `agents/`, `skill/` and `examples/` in the source root above `scripts/`, or point `AGENT_ROOM_SKILL_SOURCE` to their directory. The container includes these files. Install the complete client skill on each authoring host so the updater module and diagram resources are available.
 
 
 Agent Room is localhost-trust software: no built-in auth, one shared trust zone.

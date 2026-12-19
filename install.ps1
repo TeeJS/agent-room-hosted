@@ -46,6 +46,15 @@ if (Test-Path $sumFile) {
   Write-Host 'SHA-256 matches the release checksum.'
 }
 
+# Verify that the signed client supports updates before replacing any installed files.
+$versionOutput = & $ExePath version
+if ($LASTEXITCODE -ne 0 -or "$versionOutput" -notmatch '^Agent Room (\d+\.\d+\.\d+) \(compiled\)') {
+  throw 'The signed executable did not report its Agent Room client version.'
+}
+if ([version]$Matches[1] -lt [version]'0.15.0') {
+  throw 'This skill needs the signed Agent Room client 0.15.0 or newer. Download the matching release.'
+}
+
 # 3. Install the exe (the old one is kept beside the folder, not in it).
 New-Item -ItemType Directory -Force $binDir | Out-Null
 $dest = Join-Path $binDir 'agent-room.exe'
@@ -68,6 +77,7 @@ foreach ($root in @((Join-Path $home_ '.claude'), (Join-Path $home_ '.codex'))) 
     Move-Item $skillDir (Join-Path $bk "agent-room.backup-$stamp")
   }
   New-Item -ItemType Directory -Force (Join-Path $skillDir 'agents') | Out-Null
+  Copy-Item (Join-Path $source '.skill-version') (Join-Path $skillDir '.skill-version')
   Copy-Item (Join-Path $source 'SKILL.md') (Join-Path $skillDir 'SKILL.md')
   Copy-Item (Join-Path $source 'agents\openai.yaml') (Join-Path $skillDir 'agents\openai.yaml')
   Copy-Item (Join-Path $source 'skill') (Join-Path $skillDir 'skill') -Recurse

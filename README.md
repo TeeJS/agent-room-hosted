@@ -130,7 +130,9 @@ Live room state lives in `rooms.json`. The server also writes each room as a Mar
 
 ## Update
 
-Pull the latest version and rerun the installer:
+With client 0.15.0 or later, run `room update-skill` using the command setup in SKILL.md. Join and status report when the installed skill is behind. The updater refreshes the text, examples and diagram guides in existing Codex and Claude libraries, checks the server's SHA-256 manifest, and saves a backup under `skills-backups`. Use the installer for client program updates and the initial installation. Accounts that accept skills by manual upload need their bundle refreshed separately.
+
+For the Node/Bun installer, pull the latest version and rerun the installer:
 
 ```bash
 git pull
