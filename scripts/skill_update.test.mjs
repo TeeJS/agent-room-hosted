@@ -312,3 +312,140 @@ test("the version notice speaks plainly, only when behind, and never to a no-ski
   assert.equal(versionNotice({ installed: "0.14.0", required: "soon" }), null);
   assert.equal(versionNotice({ installed: undefined, required: "0.15.0" }), null);   // no skill found
 });
+
+// ---- Hardening (review by Astra, #161) ---------------------------------------------------
+
+test("Windows-unsafe names are refused, and so are paths that differ only by case", () => {
+  for (const bad of ["skill/a:b.md", "skill/a:stream/x.md", "skill/a*b.md", "skill/a?b.md", 'skill/a"b.md', "skill/a<b.md", "skill/a|b.md",
+    "skill/x.md.", "skill/x.md ", "skill/dir /x.md", "skill/CON.md", "skill/nul.txt", "skill/Com1.md", "skill/lpt9", "skill/aux/x.md", "skill/PRN/x.md"]) {
+    assert.equal(isAllowedSkillPath(bad), false, JSON.stringify(bad));
+  }
+  const base = { version: "0.15.0", files: [{ path: "SKILL.md", sha256: sha("x") }] };
+  const clash = validateManifest({ ...base, files: [...base.files, { path: "skill/Guide.md", sha256: sha("a") }, { path: "skill/guide.md", sha256: sha("b") }] });
+  assert.equal(clash.ok, false);
+  assert.match(clash.error, /differ only by case/);
+  const dirClash = validateManifest({ ...base, files: [...base.files, { path: "skill/A/x.md", sha256: sha("a") }, { path: "skill/a/y.md", sha256: sha("b") }] });
+  assert.equal(dirClash.ok, true, "different files in case-variant folders are not the same path (the folders merge on Windows, which is harmless here)");
+  const sameFolded = validateManifest({ ...base, files: [{ path: "Skill.md", sha256: sha("a") }, ...base.files] });
+  assert.equal(sameFolded.ok, false);
+});
+
+test("a link inside the skill's text areas is never written through; the real file replaces it and the outside stays untouched", async (t) => {
+  const src = makeSource();
+  const { dir, backups } = makeInstalled();
+  const outside = tmp();
+  write(outside, "AUTHORING.md", "OUTSIDE ORIGINAL\n");
+  write(outside, "old-guide.md", "OUTSIDE GUIDE\n");
+  write(outside, "version", "OUTSIDE VERSION\n");
+  // a linked folder inside skill/, and a hard link standing in for a linked .skill-version
+  fs.rmSync(path.join(dir, "skill", "diagrams"), { recursive: true });
+  let linked = true;
+  try { fs.symlinkSync(outside, path.join(dir, "skill", "diagrams"), "junction"); } catch { linked = false; t.diagnostic("directory links unavailable; folder half skipped"); }
+  if (!linked) write(dir, "skill/diagrams/AUTHORING.md", "# Authoring v1\n");
+  fs.rmSync(path.join(dir, SKILL_VERSION_FILE), { force: true });
+  fs.linkSync(path.join(outside, "version"), path.join(dir, SKILL_VERSION_FILE));
+
+  const result = await applyUpdate({ skillDir: dir, backupsDir: backups, manifest: buildManifest(src, "0.15.0"), readFile: readerFor(src), stamp: "L1" });
+
+  assert.equal(read(outside, "AUTHORING.md"), "OUTSIDE ORIGINAL\n");
+  assert.equal(read(outside, "old-guide.md"), "OUTSIDE GUIDE\n", "removals do not follow a link either");
+  assert.equal(read(outside, "version"), "OUTSIDE VERSION\n", "the version file is not written through a link");
+  assert.deepEqual(tree(outside), ["AUTHORING.md", "old-guide.md", "version"], "nothing new appears outside");
+  assert.equal(read(dir, "skill/diagrams/AUTHORING.md"), "# Authoring v2\n");
+  assert.equal(fs.lstatSync(path.join(dir, "skill", "diagrams")).isSymbolicLink(), false, "now a real folder");
+  assert.equal(fs.lstatSync(path.join(dir, SKILL_VERSION_FILE)).nlink, 1);
+  assert.equal(readInstalledVersion(dir), "0.15.0");
+  if (linked) assert.equal(fs.lstatSync(path.join(result.backup, "skill", "diagrams")).isSymbolicLink(), true, "the backup keeps the original link");
+});
+
+test("a file symlink in the text areas is replaced too (skipped where file links need privileges)", async (t) => {
+  const src = makeSource();
+  const { dir, backups } = makeInstalled();
+  const outside = tmp();
+  write(outside, "skill.md", "OUTSIDE SKILL\n");
+  fs.rmSync(path.join(dir, "SKILL.md"));
+  try { fs.symlinkSync(path.join(outside, "skill.md"), path.join(dir, "SKILL.md"), "file"); } catch { t.skip("file links need privileges here"); return; }
+  // a link counts as 'not there' to the plan, so SKILL.md is added fresh and the link is not copied
+  await applyUpdate({ skillDir: dir, backupsDir: backups, manifest: buildManifest(src, "0.15.0"), readFile: readerFor(src), stamp: "L2" });
+  assert.equal(read(outside, "skill.md"), "OUTSIDE SKILL\n");
+  assert.equal(read(dir, "SKILL.md"), "# Skill v2\n");
+});
+
+test("a source checkout is never swapped", async () => {
+  const src = makeSource();
+  const { dir, backups } = makeInstalled();
+  fs.mkdirSync(path.join(dir, ".git"));
+  await assert.rejects(applyUpdate({ skillDir: dir, backupsDir: backups, manifest: buildManifest(src, "0.15.0"), readFile: readerFor(src) }), /source checkout/);
+  assert.equal(read(dir, "SKILL.md"), "# Skill v1\n");
+  assert.ok(fs.existsSync(path.join(dir, ".git")));
+});
+
+test("running an update that is already current succeeds without a second backup", async () => {
+  const src = makeSource();
+  const { dir, backups } = makeInstalled();
+  const manifest = buildManifest(src, "0.15.0");
+  const first = await applyUpdate({ skillDir: dir, backupsDir: backups, manifest, readFile: readerFor(src), stamp: "R1" });
+  assert.equal(first.changed, true);
+  let fetched = 0;
+  const again = await applyUpdate({ skillDir: dir, backupsDir: backups, manifest, readFile: (p) => { fetched += 1; return readerFor(src)(p); }, stamp: "R2" });
+  assert.equal(again.changed, false);
+  assert.equal(again.backup, null);
+  assert.equal(again.version, "0.15.0");
+  assert.equal(fetched, 0, "nothing is downloaded when there is nothing to change");
+  assert.deepEqual(fs.readdirSync(backups), ["agent-room.backup-R1"], "no second backup, no staging left behind");
+});
+
+test("same files but a different recorded version still updates the version record", async () => {
+  const src = makeSource();
+  const { dir, backups } = makeInstalled("0.14.0");
+  const manifest = buildManifest(src, "0.15.0");
+  await applyUpdate({ skillDir: dir, backupsDir: backups, manifest, readFile: readerFor(src), stamp: "V1" });
+  write(dir, SKILL_VERSION_FILE, "0.14.9\n"); // files identical, recorded version behind
+  const r = await applyUpdate({ skillDir: dir, backupsDir: backups, manifest, readFile: readerFor(src), stamp: "V2" });
+  assert.equal(r.changed, true);
+  assert.equal(readInstalledVersion(dir), "0.15.0");
+});
+
+test("two updates at once are serialized: one backup, both succeed, the second reports nothing to do", async () => {
+  const src = makeSource();
+  const { dir, backups } = makeInstalled();
+  const manifest = buildManifest(src, "0.15.0");
+  const slow = async (p) => { await new Promise((r) => setTimeout(r, 15)); return readerFor(src)(p); };
+  const results = await Promise.all([
+    applyUpdate({ skillDir: dir, backupsDir: backups, manifest, readFile: slow, stamp: "C1" }),
+    applyUpdate({ skillDir: dir, backupsDir: backups, manifest, readFile: slow, stamp: "C2" }),
+    applyUpdate({ skillDir: dir, backupsDir: backups, manifest, readFile: slow, stamp: "C3" }),
+  ]);
+  assert.equal(results.filter((r) => r.changed).length, 1);
+  assert.equal(results.filter((r) => !r.changed).length, 2);
+  assert.equal(fs.readdirSync(backups).filter((n) => n.startsWith("agent-room.backup-")).length, 1);
+  assert.equal(read(dir, "SKILL.md"), "# Skill v2\n");
+  assert.equal(read(dir, "scripts/agent_room.mjs"), "// installed client, must not be touched\n");
+  assert.ok(!fs.existsSync(path.join(path.dirname(dir), ".agent-room-update.lock")), "the lock is released");
+  assert.deepEqual(fs.readdirSync(path.dirname(dir)).sort(), ["agent-room"], "nothing else is left beside the skill");
+});
+
+test("a held lock makes a second update wait, then give up with a plain message; a stale lock is taken over", async () => {
+  const src = makeSource();
+  const { dir, backups } = makeInstalled();
+  const manifest = buildManifest(src, "0.15.0");
+  const lock = path.join(path.dirname(dir), ".agent-room-update.lock");
+  fs.mkdirSync(lock);
+  await assert.rejects(applyUpdate({ skillDir: dir, backupsDir: backups, manifest, readFile: readerFor(src), lockWaitMs: 120 }), /Another skill update is already running/);
+  assert.equal(read(dir, "SKILL.md"), "# Skill v1\n");
+  assert.ok(fs.existsSync(lock), "someone else's lock is left alone");
+
+  const old = new Date(Date.now() - 3600 * 1000);
+  fs.utimesSync(lock, old, old);
+  const r = await applyUpdate({ skillDir: dir, backupsDir: backups, manifest, readFile: readerFor(src), stamp: "S1", staleLockMs: 600000 });
+  assert.equal(r.changed, true);
+  assert.ok(!fs.existsSync(lock));
+});
+
+test("the lock is released when an update fails", async () => {
+  const src = makeSource();
+  const { dir, backups } = makeInstalled();
+  const lock = path.join(path.dirname(dir), ".agent-room-update.lock");
+  await assert.rejects(applyUpdate({ skillDir: dir, backupsDir: backups, manifest: buildManifest(src, "0.15.0"), readFile: () => { throw new Error("boom"); } }), /boom/);
+  assert.ok(!fs.existsSync(lock));
+});

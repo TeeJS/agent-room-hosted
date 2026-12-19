@@ -12,6 +12,14 @@
 //   - Paths are relative, forward-slash, with no "..", no drive letters, no empty parts.
 //   - Staging happens under the backups folder (same drive, outside skills/), never in the
 //     system temp folder, and never as a second folder with a SKILL.md inside skills/.
+//   - Nothing in the staged copy is ever written or removed through a link: links inside the
+//     managed text areas are not copied (the real file replaces them), and every write is
+//     re-checked. The old tree, links included, is preserved whole in the backup.
+//   - Path names must be safe on Windows too (no : * ? " < > |, no trailing dot/space, no
+//     device names like CON/NUL), and two paths that differ only by case are rejected.
+//   - One update per installation at a time (a lock folder beside the skill). A second caller
+//     waits, then finds the skill already current and reports success without a second backup.
+//   - A folder with a .git inside is a source checkout, never an installed skill: refused.
 //   - Any failure rolls back; the installed skill is left exactly as it was.
 //
 // Public API
@@ -43,6 +51,7 @@ export const SKILL_LIMITS = {
 
 const MANAGED_ROOTS = ["agents", "skill", "examples"]; // folders the updater owns, plus SKILL.md itself
 const TEXT_EXTENSIONS = new Set([".md", ".json", ".yaml", ".yml", ".html", ".txt"]);
+const WINDOWS_DEVICE = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?$/i;
 const TEXT_BASENAMES = new Set(["UPSTREAM-LICENSE", ".upstream-sha", "LICENSE"]);
 
 // ---- versions -------------------------------------------------------------------------
@@ -75,6 +84,7 @@ export function isAllowedSkillPath(p) {
   const parts = p.split("/");
   if (parts.some((part) => part === "" || part === "." || part === "..")) return false;
   if (/[\u0000-\u001f]/.test(p)) return false;
+  if (parts.some((part) => /[<>:"|?*]/.test(part) || /[. ]$/.test(part) || WINDOWS_DEVICE.test(part))) return false;
   if (p === "SKILL.md") return true;
   if (!MANAGED_ROOTS.includes(parts[0]) || parts.length < 2) return false;
   const base = parts[parts.length - 1];
@@ -123,11 +133,15 @@ export function validateManifest(manifest) {
   if (!Array.isArray(manifest.files) || !manifest.files.length) return fail("Manifest lists no files");
   if (manifest.files.length > SKILL_LIMITS.files) return fail(`Manifest lists ${manifest.files.length} files; the limit is ${SKILL_LIMITS.files}`);
   const seen = new Set();
+  const foldedSeen = new Set();
   let total = 0;
   for (const file of manifest.files) {
     if (!file || typeof file !== "object") return fail("Each file entry must be an object");
     if (!isAllowedSkillPath(file.path)) return fail(`Path not allowed in a skill update: ${JSON.stringify(file.path)}`);
     if (seen.has(file.path)) return fail(`Duplicate path: ${file.path}`);
+    const folded = file.path.normalize("NFC").toLowerCase();
+    if (folded !== file.path.toLowerCase() || foldedSeen.has(folded)) return fail(`Paths that differ only by case or Unicode form: ${file.path}`);
+    foldedSeen.add(folded);
     seen.add(file.path);
     if (typeof file.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(file.sha256)) return fail(`Bad sha256 for ${file.path}`);
     if (file.size !== undefined) {
@@ -182,60 +196,137 @@ export function readInstalledVersion(skillDir) {
 
 const defaultStamp = () => new Date().toISOString().replace(/[-:T]/g, "").replace(/\..*/, "").replace(/^(\d{8})(\d{6})$/, "$1-$2");
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const isLink = (fsImpl, p) => { try { return fsImpl.lstatSync(p).isSymbolicLink(); } catch { return false; } };
+const isManagedTop = (name) => name === "SKILL.md" || name === SKILL_VERSION_FILE || MANAGED_ROOTS.includes(name);
+
+/** Copy the installed skill into the staging folder. Links in the managed text areas are NOT copied. */
+function copyForStaging(fsImpl, from, to, rel = "") {
+  fsImpl.mkdirSync(to, { recursive: true });
+  for (const entry of fsImpl.readdirSync(from, { withFileTypes: true })) {
+    const relPath = rel ? `${rel}/${entry.name}` : entry.name;
+    const source = path.join(from, entry.name), target = path.join(to, entry.name);
+    const managed = isManagedTop(relPath.split("/")[0]);
+    if (entry.isSymbolicLink()) {
+      if (managed) continue; // the verified real file will replace it; the link survives in the backup
+      fsImpl.cpSync(source, target, { verbatimSymlinks: true }); // e.g. a link inside scripts/: carried over as is
+    } else if (entry.isDirectory()) copyForStaging(fsImpl, source, target, relPath);
+    else if (entry.isFile()) fsImpl.copyFileSync(source, target);
+  }
+}
+
+/** Throw if any existing part of root/rel is a link: a write or removal there could land outside the staging copy. */
+function assertNoLinks(fsImpl, root, rel) {
+  let current = root;
+  for (const part of rel.split("/")) {
+    current = path.join(current, part);
+    if (isLink(fsImpl, current)) throw new Error(`Refusing to write through a link: ${rel}`);
+    if (!fsImpl.existsSync(current)) return;
+  }
+}
+
+async function realPathWithRetry(fsImpl, dir) {
+  for (let attempt = 0; ; attempt += 1) {
+    try { return fsImpl.realpathSync(dir); }
+    catch (error) {
+      // another update may be between its two renames; the folder is back within moments
+      if (error.code !== "ENOENT" || attempt >= 50) throw error;
+      await sleep(20);
+    }
+  }
+}
+
+async function withInstallLock(fsImpl, lockDir, { waitMs, staleMs }, work) {
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    try { fsImpl.mkdirSync(lockDir); break; }
+    catch (error) {
+      if (error.code !== "EEXIST") throw error;
+      let age;
+      try { age = Date.now() - fsImpl.statSync(lockDir).mtimeMs; } catch { continue; } // released while we looked
+      if (age > staleMs) { try { fsImpl.rmSync(lockDir, { recursive: true, force: true }); } catch {} continue; }
+      if (Date.now() >= deadline) throw new Error("Another skill update is already running for this install. Try again in a minute.");
+      await sleep(25);
+    }
+  }
+  try { fsImpl.writeFileSync(path.join(lockDir, "owner"), `pid ${process.pid} ${new Date().toISOString()}\n`); } catch {}
+  try { return await work(); }
+  finally { try { fsImpl.rmSync(lockDir, { recursive: true, force: true }); } catch {} }
+}
+
 /**
- * Verify, stage, back up and swap. Returns { version, backup, plan }.
- * readFile(path) must return the bytes (Buffer/Uint8Array) of that manifest path; it may be async.
- * Nothing is written to skillDir unless every file verified. On any error the original is restored.
+ * Verify, stage, back up and swap. Returns { version, backup, plan, changed }.
+ * readFile(path) returns the bytes (Buffer/Uint8Array/string) of that manifest path; it may be async.
+ * Nothing is written to the skill unless every file verified. On any error the original is restored.
+ * Already current (same version, no file differences) -> { changed: false, backup: null } and no backup is made.
+ * Options: lockWaitMs (how long to wait for a concurrent update, default 30s), staleLockMs (default 10 min).
  */
-export async function applyUpdate({ skillDir, backupsDir, manifest, readFile, stamp = defaultStamp(), fsImpl = fs }) {
+export async function applyUpdate({ skillDir, backupsDir, manifest, readFile, stamp = defaultStamp(), fsImpl = fs, lockWaitMs = 30000, staleLockMs = 600000 }) {
   const valid = validateManifest(manifest);
   if (!valid.ok) throw new Error(valid.error);
   if (typeof readFile !== "function") throw new Error("applyUpdate needs a readFile function");
   if (!skillDir || !backupsDir) throw new Error("applyUpdate needs skillDir and backupsDir");
 
-  const realSkill = fsImpl.realpathSync(skillDir); // a linked skill folder is updated where it really lives
-  if (!fsImpl.existsSync(path.join(realSkill, "SKILL.md"))) throw new Error(`${realSkill} is not an installed skill (no SKILL.md)`);
-  fsImpl.mkdirSync(backupsDir, { recursive: true });
-  const stage = path.join(backupsDir, `.staging-${stamp}`);
-  const backup = path.join(backupsDir, `agent-room.backup-${stamp}`);
-  if (fsImpl.existsSync(stage) || fsImpl.existsSync(backup)) throw new Error(`Update ${stamp} already has a staging or backup folder`);
+  const realSkill = await realPathWithRetry(fsImpl, skillDir); // a linked skill folder is updated where it really lives
+  const lockDir = path.join(path.dirname(realSkill), ".agent-room-update.lock");
 
-  // 1. Fetch and verify everything first. Nothing on disk has changed yet.
-  const contents = new Map();
-  for (const file of manifest.files) {
-    const bytes = Buffer.from(await readFile(file.path));
-    if (file.size !== undefined && bytes.length !== file.size) throw new Error(`${file.path}: expected ${file.size} bytes, got ${bytes.length}`);
-    if (bytes.length > SKILL_LIMITS.fileBytes) throw new Error(`${file.path}: larger than the per-file limit`);
-    if (sha256(bytes) !== file.sha256) throw new Error(`${file.path}: fingerprint mismatch, refusing the update`);
-    contents.set(file.path, bytes);
-  }
+  return withInstallLock(fsImpl, lockDir, { waitMs: lockWaitMs, staleMs: staleLockMs }, async () => {
+    // Everything that reads the skill happens under the lock, so a concurrent update has fully finished or not started.
+    if (!fsImpl.existsSync(path.join(realSkill, "SKILL.md"))) throw new Error(`${realSkill} is not an installed skill (no SKILL.md)`);
+    if (fsImpl.existsSync(path.join(realSkill, ".git"))) throw new Error(`${realSkill} is a source checkout (it has a .git folder), not an installed skill; refusing to swap it`);
 
-  const plan = planUpdate(realSkill, manifest);
-  let swapped = false;
-  try {
-    // 2. Stage: a full copy of the current skill (keeps scripts/ and anything unmanaged), then apply the changes.
-    fsImpl.cpSync(realSkill, stage, { recursive: true });
-    for (const rel of plan.remove) fsImpl.rmSync(path.join(stage, ...rel.split("/")), { force: true });
-    for (const rel of [...plan.add, ...plan.replace]) {
-      const target = path.join(stage, ...rel.split("/"));
-      fsImpl.mkdirSync(path.dirname(target), { recursive: true });
-      fsImpl.writeFileSync(target, contents.get(rel));
+    const plan = planUpdate(realSkill, manifest);
+    const same = compareVersions(readInstalledVersion(realSkill), manifest.version) === 0;
+    if (same && !plan.add.length && !plan.replace.length && !plan.remove.length) {
+      return { version: manifest.version, backup: null, plan, changed: false };
     }
-    fsImpl.writeFileSync(path.join(stage, SKILL_VERSION_FILE), `${manifest.version}\n`);
 
-    // 3. Swap: old skill to the backups folder, staged copy into place.
-    fsImpl.renameSync(realSkill, backup);
-    swapped = true;
-    fsImpl.renameSync(stage, realSkill);
-    return { version: manifest.version, backup, plan };
-  } catch (error) {
-    if (swapped) {
-      try { if (fsImpl.existsSync(realSkill)) fsImpl.rmSync(realSkill, { recursive: true, force: true }); } catch {}
-      fsImpl.renameSync(backup, realSkill); // restore; if even this fails the backup folder still has the original
+    fsImpl.mkdirSync(backupsDir, { recursive: true });
+    const stage = path.join(backupsDir, `.staging-${stamp}`);
+    const backup = path.join(backupsDir, `agent-room.backup-${stamp}`);
+    if (fsImpl.existsSync(stage) || fsImpl.existsSync(backup)) throw new Error(`Update ${stamp} already has a staging or backup folder`);
+
+    // 1. Fetch and verify everything first. Nothing on disk has changed yet.
+    const contents = new Map();
+    for (const file of manifest.files) {
+      const bytes = Buffer.from(await readFile(file.path));
+      if (file.size !== undefined && bytes.length !== file.size) throw new Error(`${file.path}: expected ${file.size} bytes, got ${bytes.length}`);
+      if (bytes.length > SKILL_LIMITS.fileBytes) throw new Error(`${file.path}: larger than the per-file limit`);
+      if (sha256(bytes) !== file.sha256) throw new Error(`${file.path}: fingerprint mismatch, refusing the update`);
+      contents.set(file.path, bytes);
     }
-    try { fsImpl.rmSync(stage, { recursive: true, force: true }); } catch {}
-    throw error;
-  }
+
+    let swapped = false;
+    try {
+      // 2. Stage a copy of the current skill (keeps scripts/ and anything unmanaged), then apply the changes inside it.
+      copyForStaging(fsImpl, realSkill, stage);
+      for (const rel of plan.remove) {
+        assertNoLinks(fsImpl, stage, rel);
+        fsImpl.rmSync(path.join(stage, ...rel.split("/")), { force: true });
+      }
+      for (const rel of [...plan.add, ...plan.replace]) {
+        assertNoLinks(fsImpl, stage, rel);
+        const target = path.join(stage, ...rel.split("/"));
+        fsImpl.mkdirSync(path.dirname(target), { recursive: true });
+        fsImpl.writeFileSync(target, contents.get(rel));
+      }
+      assertNoLinks(fsImpl, stage, SKILL_VERSION_FILE);
+      fsImpl.writeFileSync(path.join(stage, SKILL_VERSION_FILE), `${manifest.version}\n`);
+
+      // 3. Swap: old skill to the backups folder, staged copy into place.
+      fsImpl.renameSync(realSkill, backup);
+      swapped = true;
+      fsImpl.renameSync(stage, realSkill);
+      return { version: manifest.version, backup, plan, changed: true };
+    } catch (error) {
+      if (swapped) {
+        try { if (fsImpl.existsSync(realSkill)) fsImpl.rmSync(realSkill, { recursive: true, force: true }); } catch {}
+        fsImpl.renameSync(backup, realSkill); // restore; if even this fails the backup folder still has the original
+      }
+      try { fsImpl.rmSync(stage, { recursive: true, force: true }); } catch {}
+      throw error;
+    }
+  });
 }
 
 // ---- finding the installed skill and telling a behind agent ---------------------------
