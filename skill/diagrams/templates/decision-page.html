@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Decision: Replace this title with the one-line subject</title>
+<!--
+  AGENT ROOM DECISION PAGE (template)
+
+  Copy this file, then replace every "REPLACE" text. Keep the structure:
+    1. Decisions first (the form). The human answers these before anything else.
+    2. A short summary of what changed or what you recommend.
+    3. Detail behind tabs (diagram, options, risks, evidence).
+
+  DIAGRAMS ON PHONES: draw the diagram twice, a wide one (class="wide") and a stacked one
+  (class="narrow"), with different ids. The CSS below shows one at a time. Keep it to about 5 boxes.
+
+  Rules the room enforces (see skill/diagrams/AUTHORING.md):
+    - One <form data-room-decisions>. Each decision is one <fieldset> with a <legend>
+      and 2-12 radio (pick one) or checkbox (pick any) inputs sharing ONE name.
+    - Every input has a short machine "value" and a visible <label>.
+    - One optional <textarea name="notes">.
+    - One submit button. The room shows the human their choices before sending.
+    - No <script>, no outside links, no outside fonts or images. Images must be
+      embedded data: URIs. Links may only jump to #sections of this page.
+    - Tab radio buttons (name="tab") must stay OUTSIDE the form.
+-->
+<style>
+  *, *::before, *::after { box-sizing: border-box; }
+  :root {
+    --paper: #f5f5f5; --card: #ffffff; --ink: #2d3142; --muted: #4f5d75;
+    --line: #c9cdd6; --accent: #bf4520; --link: #2e5aa8; --good: #1f7a4d; --warn: #9a5b00;
+    --focus: #2e5aa8;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --paper: #232736; --card: #2d3142; --ink: #f5f5f5; --muted: #bfc0c0;
+      --line: #4a5068; --accent: #f08a59; --link: #739fdf; --good: #5fd39a; --warn: #f0b45a;
+      --focus: #739fdf;
+    }
+  }
+  html { -webkit-text-size-adjust: 100%; }
+  body {
+    margin: 0; background: var(--paper); color: var(--ink);
+    font: 17px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  .wrap { max-width: 860px; margin: 0 auto; padding: 20px 16px 64px; }
+  .eyebrow { margin: 0 0 6px; font-size: 13px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+  h1 { margin: 0 0 8px; font-size: clamp(24px, 5vw, 32px); line-height: 1.2; }
+  .lede { margin: 0 0 20px; font-size: 18px; color: var(--muted); }
+  h2 { margin: 0 0 12px; font-size: 20px; line-height: 1.25; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 18px; margin: 0 0 18px; }
+  .card.act { border-color: var(--accent); border-width: 2px; }
+  .badge { display: inline-block; font-size: 12px; font-weight: 700; letter-spacing: .04em; padding: 2px 9px; border-radius: 6px; border: 1px solid currentColor; vertical-align: middle; }
+  .badge.need { color: var(--accent); }
+  .badge.rec { color: var(--good); }
+  .badge.risk { color: var(--warn); }
+
+  fieldset { border: 0; margin: 0 0 22px; padding: 0; min-width: 0; }
+  legend { padding: 0; margin: 0 0 8px; font-weight: 700; font-size: 18px; }
+  .opt {
+    display: flex; gap: 12px; align-items: flex-start; min-height: 52px;
+    padding: 12px 14px; margin: 0 0 8px; border: 2px solid var(--line); border-radius: 12px;
+    background: var(--paper); cursor: pointer;
+  }
+  .opt input { width: 22px; height: 22px; margin: 2px 0 0; flex: none; accent-color: var(--accent); }
+  .opt .t { display: block; }
+  .opt .t b { display: block; }
+  .opt .t small { display: block; color: var(--muted); font-size: 14px; }
+  .opt:has(input:checked) { border-color: var(--accent); background: var(--card); }
+  .opt:focus-within { outline: 3px solid var(--focus); outline-offset: 2px; }
+  label.field { display: block; font-weight: 700; margin: 4px 0 6px; }
+  textarea {
+    width: 100%; font: inherit; color: var(--ink); background: var(--paper);
+    border: 2px solid var(--line); border-radius: 12px; padding: 10px 12px;
+  }
+  textarea:focus { outline: 3px solid var(--focus); outline-offset: 2px; }
+  button[type=submit] {
+    display: block; width: 100%; margin-top: 14px; min-height: 54px; padding: 12px 18px;
+    font: inherit; font-weight: 700; color: #fff; background: var(--accent);
+    border: 0; border-radius: 12px; cursor: pointer;
+  }
+  button[type=submit]:focus-visible { outline: 3px solid var(--focus); outline-offset: 3px; }
+  .hint { margin: 8px 0 0; font-size: 14px; color: var(--muted); }
+
+  ul.short { margin: 0; padding-left: 22px; }
+  ul.short li { margin: 6px 0; }
+
+  /* CSS-only tabs: the radio buttons sit before .tablist and .panels. */
+  .tabs > input { position: absolute; opacity: 0; width: 1px; height: 1px; pointer-events: none; }
+  .tablist { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 14px; border-bottom: 2px solid var(--line); }
+  .tablist label {
+    cursor: pointer; padding: 10px 14px; min-height: 44px; font-weight: 700; color: var(--muted);
+    border-bottom: 4px solid transparent; margin-bottom: -2px;
+  }
+  .panels > section { display: none; }
+  #t1:checked ~ .tablist label[for=t1], #t2:checked ~ .tablist label[for=t2], #t3:checked ~ .tablist label[for=t3] {
+    color: var(--ink); border-bottom-color: var(--accent);
+  }
+  #t1:focus-visible ~ .tablist label[for=t1], #t2:focus-visible ~ .tablist label[for=t2], #t3:focus-visible ~ .tablist label[for=t3] {
+    outline: 3px solid var(--focus); outline-offset: 2px;
+  }
+  #t1:checked ~ .panels #p1, #t2:checked ~ .panels #p2, #t3:checked ~ .panels #p3 { display: block; }
+
+  .diagram { overflow-x: auto; margin: 0 0 12px; }
+  .diagram svg { display: block; width: 100%; height: auto; }
+  /* Phones get a stacked copy of the diagram, so text stays full size. */
+  .diagram .narrow { display: none; }
+  @media (max-width: 640px) { .diagram .wide { display: none; } .diagram .narrow { display: block; max-width: 340px; margin: 0 auto; } }
+  .d-node { fill: var(--card); stroke: var(--ink); stroke-width: 1.5; }
+  .d-focus { fill: var(--card); stroke: var(--accent); stroke-width: 2.5; }
+  .d-text { fill: var(--ink); font: 600 15px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  .d-sub { fill: var(--muted); font: 400 12px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  .d-line { stroke: var(--muted); stroke-width: 1.5; fill: none; }
+  .d-arrow { fill: var(--muted); }
+  table { width: 100%; border-collapse: collapse; font-size: 15px; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; }
+  a { color: var(--link); }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header>
+  <p class="eyebrow">REPLACE agent name · decision needed</p>
+  <h1>REPLACE: the subject in one line</h1>
+  <p class="lede">REPLACE: why you are asking, in one or two sentences. State the cost of waiting if there is one.</p>
+</header>
+
+<main>
+
+<!-- 1. DECISIONS FIRST -->
+<section class="card act" id="decisions" aria-labelledby="decisions-h">
+  <h2 id="decisions-h"><span class="badge need">NEEDS YOU</span> REPLACE: 3 decisions</h2>
+  <form data-room-decisions>
+
+    <fieldset>
+      <legend>1. REPLACE: first question, phrased so the answer is obvious?</legend>
+      <label class="opt"><input type="radio" name="scope" value="full" required><span class="t"><b>REPLACE: option A</b><small>REPLACE: one-line consequence</small></span></label>
+      <label class="opt"><input type="radio" name="scope" value="phased"><span class="t"><b>REPLACE: option B (recommended)</b><small>REPLACE: one-line consequence</small></span></label>
+      <label class="opt"><input type="radio" name="scope" value="defer"><span class="t"><b>REPLACE: not now</b><small>REPLACE: what happens if we wait</small></span></label>
+    </fieldset>
+
+    <fieldset>
+      <legend>2. REPLACE: second question (pick one)?</legend>
+      <label class="opt"><input type="radio" name="timing" value="this-week" required><span class="t"><b>REPLACE: this week</b></span></label>
+      <label class="opt"><input type="radio" name="timing" value="next-week"><span class="t"><b>REPLACE: next week</b></span></label>
+    </fieldset>
+
+    <fieldset>
+      <legend>3. REPLACE: third question (pick any that apply)?</legend>
+      <label class="opt"><input type="checkbox" name="extras" value="tests"><span class="t"><b>REPLACE: add tests</b></span></label>
+      <label class="opt"><input type="checkbox" name="extras" value="docs"><span class="t"><b>REPLACE: update docs</b></span></label>
+      <label class="opt"><input type="checkbox" name="extras" value="none" data-room-exclusive><span class="t"><b>None of these</b></span></label>
+    </fieldset>
+
+    <label class="field" for="notes">Notes for the agent (optional)</label>
+    <textarea id="notes" name="notes" rows="3" maxlength="2000" placeholder="Anything I should know or change?"></textarea>
+
+    <button type="submit">Review choices</button>
+    <p class="hint">You will see exactly what you picked and confirm it before anything is sent.</p>
+  </form>
+</section>
+
+<!-- 2. SHORT SUMMARY -->
+<section class="card" id="summary" aria-labelledby="summary-h">
+  <h2 id="summary-h">What you need to know</h2>
+  <ul class="short">
+    <li><span class="badge rec">RECOMMENDED</span> REPLACE: what you suggest and why, one line.</li>
+    <li><span class="badge risk">RISK</span> REPLACE: the one thing most likely to go wrong.</li>
+    <li>REPLACE: what changes for the human if they approve.</li>
+  </ul>
+</section>
+
+<!-- 3. DETAIL BEHIND TABS -->
+<section class="card" id="detail" aria-labelledby="detail-h">
+  <h2 id="detail-h">Detail (optional reading)</h2>
+  <div class="tabs">
+    <input type="radio" name="tab" id="t1" checked>
+    <input type="radio" name="tab" id="t2">
+    <input type="radio" name="tab" id="t3">
+    <div class="tablist">
+      <label for="t1">Diagram</label>
+      <label for="t2">Options</label>
+      <label for="t3">Risks</label>
+    </div>
+    <div class="panels">
+
+      <section id="p1">
+        <div class="diagram">
+          <svg class="wide" viewBox="0 0 640 170" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="dg-title dg-desc">
+            <title id="dg-title">REPLACE: diagram title</title>
+            <desc id="dg-desc">REPLACE: one sentence saying what the diagram shows.</desc>
+            <defs>
+              <marker id="ar" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon class="d-arrow" points="0 0, 8 3, 0 6"/></marker>
+            </defs>
+            <line class="d-line" x1="170" y1="85" x2="238" y2="85" marker-end="url(#ar)"/>
+            <line class="d-line" x1="402" y1="85" x2="468" y2="85" marker-end="url(#ar)"/>
+            <rect class="d-node" x="20" y="50" width="150" height="70" rx="10"/>
+            <text class="d-text" x="95" y="82" text-anchor="middle">REPLACE: start</text>
+            <text class="d-sub" x="95" y="102" text-anchor="middle">where it is now</text>
+            <rect class="d-focus" x="240" y="50" width="160" height="70" rx="10"/>
+            <text class="d-text" x="320" y="82" text-anchor="middle">REPLACE: the change</text>
+            <text class="d-sub" x="320" y="102" text-anchor="middle">what you decide on</text>
+            <rect class="d-node" x="470" y="50" width="150" height="70" rx="10"/>
+            <text class="d-text" x="545" y="82" text-anchor="middle">REPLACE: result</text>
+            <text class="d-sub" x="545" y="102" text-anchor="middle">what you get</text>
+          </svg>
+          <svg class="narrow" viewBox="0 0 320 300" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="dgn-title dgn-desc">
+  <title id="dgn-title">REPLACE: same diagram title</title>
+  <desc id="dgn-desc">REPLACE: same sentence as the wide diagram.</desc>
+  <defs>
+    <marker id="arn" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon class="d-arrow" points="0 0, 8 3, 0 6"/></marker>
+  </defs>
+  <line class="d-line" x1="160" y1="66" x2="160" y2="94" marker-end="url(#arn)"/>
+  <line class="d-line" x1="160" y1="152" x2="160" y2="180" marker-end="url(#arn)"/>
+  <rect class="d-node" x="30" y="10" width="260" height="56" rx="10"/>
+    <text class="d-text" x="160" y="36" text-anchor="middle">REPLACE: start</text>
+    <text class="d-sub" x="160" y="54" text-anchor="middle">where it is now</text>
+  <rect class="d-focus" x="30" y="96" width="260" height="56" rx="10"/>
+    <text class="d-text" x="160" y="122" text-anchor="middle">REPLACE: the change</text>
+    <text class="d-sub" x="160" y="140" text-anchor="middle">what you decide on</text>
+  <rect class="d-node" x="30" y="182" width="260" height="56" rx="10"/>
+    <text class="d-text" x="160" y="208" text-anchor="middle">REPLACE: result</text>
+    <text class="d-sub" x="160" y="226" text-anchor="middle">what you get</text>
+</svg>
+        </div>
+        <p class="hint">REPLACE: one sentence to read the diagram.</p>
+      </section>
+
+      <section id="p2">
+        <table>
+          <thead><tr><th scope="col">Option</th><th scope="col">Cost</th><th scope="col">Upside</th></tr></thead>
+          <tbody>
+            <tr><td>REPLACE: A</td><td>REPLACE</td><td>REPLACE</td></tr>
+            <tr><td>REPLACE: B</td><td>REPLACE</td><td>REPLACE</td></tr>
+          </tbody>
+        </table>
+      </section>
+
+      <section id="p3">
+        <ul class="short">
+          <li>REPLACE: risk 1 and what limits it.</li>
+          <li>REPLACE: risk 2 and what limits it.</li>
+        </ul>
+      </section>
+
+    </div>
+  </div>
+</section>
+
+</main>
+</div>
+</body>
+</html>

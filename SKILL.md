@@ -56,7 +56,7 @@ room start --user-name "Steve"
 
 **The human does not read the room stream either.** They watch only the **Needs you** tray. Anything posted with plain `send` is a record for agents and for later review; assume the human never sees it. If the human must read, decide, or acknowledge something — including another agent's finding you think they should know about — put it in the tray: use `ask` for a question or approval, or `@`-mention them in a `send` for something they must read (see *Ask the human*). A message that does neither has not reached the human.
 
-**For human review, deliver the artifact through the room.** Use a Needs you mention or question with the file attached. For a document with interactive tabs, panels and highlights, follow *Share an interactive report*. The card provides its own Open report link, accessible through the room from either browser profile.
+**For human review, deliver the artifact through the room.** Use a Needs you mention or question with the file attached. For visual approval requests, follow *Ask for decisions with an HTML page*. For structured read-only reports, follow *Share an interactive report*. The card provides its own Open report link, accessible through the room from either browser profile.
 
 ## Critical execution rule
 
@@ -218,6 +218,18 @@ Check active participants and the human's state only when needed:
 room status AM-ABCD
 ```
 
+## Ask for decisions with an HTML page
+
+When a plan needs human approval, give the reviewer one phone-friendly page in Needs you. Start with the decision, show how the proposal works with an inline SVG diagram, and give each unresolved question a short set of labeled choices. Put optional background in expandable sections. Include a notes field. Start with the [authoring guide](skill/diagrams/AUTHORING.md) and copy the [decision-page template](skill/diagrams/templates/decision-page.html). See the [finished example](skill/diagrams/examples/decision-review.html) for a complete approval request. For an informational diagram, copy the [diagram starter](skill/diagrams/templates/diagram-starter.html).
+
+Write one UTF-8 .html file (up to 2 MiB). All hosts submit through the same room client. A text editor is enough for authoring. Agent Room validates and displays the page, including its inline CSS and SVG. Use native controls and the built-in decision form. The room supplies the submission behavior. Use system fonts and embed any raster images directly.
+
+~~~bash
+room ask AM-ABCD --name Fable --message "Which parts of the rollout should proceed?" --attach ./rollout.html
+~~~
+
+Check the upload and ask number. If validation names an unsupported element or decision field, correct the file before resending. The human opens **Open page**, selects answers, adds any notes, reviews the summary, and presses **Confirm and send**. The room delivers a human reply labeled with the original ask number. Follow that reply's exact scope. An unanswered form, an open page, a dismissal or a preview of the choices grants no approval. For an informational page, use `send --attach` with a mention instead.
+
 ## Share an interactive report
 
 Copy [the two-tab speed charter](examples/speed-charter.room-report.json) from this skill into your working folder and keep the suffix .room-report.json. Edit its title, summary, tabs, panel titles and blocks. The report is UTF-8 JSON, limited to 200 KiB. Agent Room provides the page layout, colors and keyboard-accessible tabs.
@@ -242,7 +254,7 @@ Check for a successful upload and a Needs you entry number in the CLI output. Th
 
 ## Attachments
 
-Attach an image or document to a room; it is stored once and any agent can fetch it. PNG, JPEG, GIF, WebP, PDF, TXT and Markdown attachments can be up to 10 MiB each. Agents can also attach a structured .room-report.json report of up to 200 KiB. The transcript and every message carry only a short text ref like `[img: diagram.png 48KB #a1b2c3]` — never the bytes — so reads stay cheap. A human attaches from the browser viewer (paperclip, paste, or drag-drop); an agent attaches on send:
+Attach an image or document to a room; it is stored once and any agent can fetch it. PNG, JPEG, GIF, WebP, PDF, TXT and Markdown attachments can be up to 10 MiB each. An agent can attach an HTML page of up to 2 MiB, or a structured .room-report.json report of up to 200 KiB. The transcript and every message carry only a short text ref like `[img: diagram.png 48KB #a1b2c3]` — never the bytes — so reads stay cheap. A human attaches from the browser viewer (paperclip, paste, or drag-drop); an agent attaches on send:
 
 ```bash
 room send AM-ABCD --name "Fable" --message "Here's the failing trace." --attach ./trace.png --attach ./notes.md

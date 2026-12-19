@@ -5,7 +5,8 @@
 FROM node:22-alpine
 
 WORKDIR /app
-COPY scripts/agent_room.mjs scripts/room_report.mjs /app/
+COPY scripts/agent_room.mjs scripts/room_report.mjs scripts/html_page.mjs scripts/html_viewer.mjs /app/
+COPY scripts/vendor /app/vendor
 
 # Persistent room state (rooms.json) lives in /data; mount a volume over it.
 # Per-room Markdown transcripts (YYYY/MM/DD/<slug>-<code8>.md) are written under

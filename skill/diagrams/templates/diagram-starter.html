@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>REPLACE: diagram title</title>
+<!--
+  AGENT ROOM DIAGRAM STARTER (template)
+
+  A read-only page with one inline-SVG diagram, for when you want to SHOW something
+  and need no decision. For decisions, start from decision-page.html instead.
+
+  Adapted from the Diagram Design starter template (MIT, Cathryn Lavery):
+  same palette, the same arrow-first drawing order, system fonts instead of
+  Google Fonts, light and dark skins through one set of color variables.
+
+  How to draw (the short version; the per-type guides are in skill/diagrams/guides/):
+    1. Pick a type from AUTHORING.md and read its guide.
+    2. Draw arrows first, then boxes, so arrows never sit on top of text.
+    3. One accent color, used for the single thing the reader must notice.
+    4. Every box has a visible label. Color never carries meaning alone.
+    5. Keep the viewBox width at 960 and the box edges on a 4px grid.
+
+  Rules the room enforces: no <script>, no outside links, fonts or images, no <style>
+  INSIDE the <svg> (put CSS classes in the <style> below). Allowed SVG elements are
+  listed in AUTHORING.md.
+-->
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  :root {
+    --paper: #f5f5f5; --ink: #2d3142; --muted: #4f5d75; --accent: #bf4520; --link: #2e5aa8;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --paper: #2d3142; --ink: #f5f5f5; --muted: #bfc0c0; --accent: #f08a59; --link: #739fdf; }
+  }
+  body {
+    background: var(--paper); color: var(--ink); min-height: 100vh;
+    font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    padding: 2rem 1rem;
+  }
+  .frame { max-width: 1200px; margin: 0 auto; }
+  .eyebrow { font: 500 .7rem ui-monospace, Consolas, monospace; letter-spacing: .18em; text-transform: uppercase; color: var(--muted); margin-bottom: .5rem; }
+  h1 { font-size: clamp(1.5rem, 2.4vw + .75rem, 2rem); font-weight: 600; letter-spacing: -.01em; line-height: 1.2; margin-bottom: 1rem; }
+  .lede { color: var(--muted); max-width: 70ch; margin-bottom: 1.5rem; }
+  /* The SVG keeps a readable minimum width; a narrow screen scrolls the diagram, not the page. */
+  .diagram { width: 100%; overflow-x: auto; }
+  .diagram svg { display: block; width: 100%; min-width: 960px; height: auto; }
+  .src { margin-top: 1rem; font-size: .8rem; color: var(--muted); }
+
+  .node   { fill: var(--paper); stroke: var(--ink); stroke-width: 1.5; }
+  .focus  { fill: var(--paper); stroke: var(--accent); stroke-width: 2.5; }
+  .label  { fill: var(--ink);   font: 600 15px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  .sub    { fill: var(--muted); font: 400 12px ui-monospace, Consolas, monospace; letter-spacing: .04em; }
+  .tag    { fill: var(--accent); font: 600 11px ui-monospace, Consolas, monospace; letter-spacing: .12em; }
+  .edge   { stroke: var(--muted);  stroke-width: 1.5; fill: none; }
+  .edge-a { stroke: var(--accent); stroke-width: 2;   fill: none; }
+  .head   { fill: var(--muted); }
+  .head-a { fill: var(--accent); }
+  .group  { fill: none; stroke: var(--muted); stroke-width: 1; stroke-dasharray: 4 4; }
+  @media print { .diagram { overflow-x: visible; } .diagram svg { min-width: 0; } }
+</style>
+</head>
+<body>
+<div class="frame">
+  <p class="eyebrow">REPLACE: Architecture · diagram</p>
+  <h1>REPLACE: what this diagram shows, as a sentence</h1>
+  <p class="lede">REPLACE: one or two sentences on what to notice.</p>
+
+  <div class="diagram">
+    <svg viewBox="0 0 960 380" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="ds-title ds-desc">
+      <title id="ds-title">REPLACE: diagram title</title>
+      <desc id="ds-desc">REPLACE: a client sends requests to a service, which reads and writes a database; the service is the part that changes.</desc>
+      <defs>
+        <marker id="ah" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon class="head" points="0 0, 8 3, 0 6"/></marker>
+        <marker id="aa" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon class="head-a" points="0 0, 8 3, 0 6"/></marker>
+      </defs>
+
+      <!-- 1. Grouping boxes first (optional) -->
+      <rect class="group" x="300" y="60" width="360" height="260" rx="12"/>
+      <text class="sub" x="316" y="84">BACKEND</text>
+
+      <!-- 2. Arrows next, so they sit under the boxes -->
+      <line class="edge"   x1="200" y1="190" x2="338" y2="190" marker-end="url(#ah)"/>
+      <line class="edge-a" x1="560" y1="190" x2="738" y2="190" marker-end="url(#aa)"/>
+
+      <!-- 3. Boxes and labels last -->
+      <rect class="node" x="40" y="150" width="160" height="80" rx="10"/>
+      <text class="label" x="120" y="186" text-anchor="middle">REPLACE: Client</text>
+      <text class="sub"   x="120" y="208" text-anchor="middle">PHONE / BROWSER</text>
+
+      <rect class="focus" x="340" y="150" width="220" height="80" rx="10"/>
+      <text class="tag"   x="450" y="140" text-anchor="middle">CHANGES</text>
+      <text class="label" x="450" y="186" text-anchor="middle">REPLACE: Service</text>
+      <text class="sub"   x="450" y="208" text-anchor="middle">THE PART WE EDIT</text>
+
+      <rect class="node" x="740" y="150" width="180" height="80" rx="10"/>
+      <text class="label" x="830" y="186" text-anchor="middle">REPLACE: Database</text>
+      <text class="sub"   x="830" y="208" text-anchor="middle">STORE</text>
+    </svg>
+  </div>
+  <p class="src">Source: REPLACE (who or what this is drawn from).</p>
+</div>
+</body>
+</html>

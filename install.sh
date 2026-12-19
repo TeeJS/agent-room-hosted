@@ -41,11 +41,14 @@ if [ "$SOURCE_REAL" != "$DEST_REAL" ]; then
     echo "Backed up existing Codex skill to $CODEX_BACKUPS/agent-room.backup-$STAMP"
   fi
   mkdir -p "$CODEX_SKILL/agents" "$CODEX_SKILL/scripts"
+  cp -R "$SOURCE_DIR/skill" "$CODEX_SKILL/skill"
   cp -R "$SOURCE_DIR/examples" "$CODEX_SKILL/examples"
   cp "$SOURCE_DIR/SKILL.md" "$CODEX_SKILL/SKILL.md"
   cp "$SOURCE_DIR/agents/openai.yaml" "$CODEX_SKILL/agents/openai.yaml"
   cp "$SOURCE_DIR/scripts/agent_room.mjs" "$CODEX_SKILL/scripts/agent_room.mjs"
   cp "$SOURCE_DIR/scripts/room_report.mjs" "$CODEX_SKILL/scripts/room_report.mjs"
+  cp "$SOURCE_DIR/scripts/html_page.mjs" "$SOURCE_DIR/scripts/html_viewer.mjs" "$CODEX_SKILL/scripts/"
+  cp -R "$SOURCE_DIR/scripts/vendor" "$CODEX_SKILL/scripts/"
   chmod +x "$CODEX_SKILL/scripts/agent_room.mjs"
 fi
 
