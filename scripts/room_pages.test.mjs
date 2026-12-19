@@ -166,13 +166,27 @@ test("pages belong to their own room only", async () => {
   assert.equal((await api("GET", `/api/rooms/AM-NOSUCHROOM0000000000000/pages`)).status, 404);
 });
 
-test("only HTML pages are listed as pages; images and notes shared in the room are not plans", async () => {
+test("images and documents shared in the room are listed too, as shared files that cannot be pinned", async () => {
   const code = await newRoom();
   const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Zl1EAAAAASUVORK5CYII=", "base64");
-  assert.equal((await upload(code, "pic.png", "image/png", png)).status, 201);
+  const image = await json(await upload(code, "pic.png", "image/png", png));
+  const notes = await upload(code, "notes.md", "text/markdown", "# Notes\n");
+  assert.equal(notes.status, 201);
+  // an upload alone is not shared in the room until a message carries it
+  assert.deepEqual((await pagesOf(code)).pages, [], "uploaded but not yet sent in any message: not listed");
+  const sent = await api("POST", `/api/rooms/${code}/messages`, { name: "Writer", content: "files", attachments: [image.id] });
+  assert.equal(sent.status, 201, await sent.clone().text());
   await shareHtml(code, "real.html", plainPage("The real page"));
-  const titles = (await pagesOf(code)).pages.map((p) => p.title);
-  assert.deepEqual(titles, ["The real page"]);
+
+  const list = await pagesOf(code);
+  assert.deepEqual(list.pages.map((p) => p.content_type), ["text/html", "image/png"], "newest first, the image is listed");
+  const file = list.pages.find((p) => p.content_type === "image/png");
+  assert.equal(file.status, "shared");
+  assert.equal(file.filename, "pic.png");
+  assert.ok(file.title && file.url, "a name to show and a link to open");
+  const refused = await api("POST", `/api/rooms/${code}/pin-plan`, { name: "Writer", page_id: file.id, message_id: file.message_id });
+  assert.ok([400, 404].includes(refused.status), "an image is not a plan");
+  assert.equal((await pagesOf(code)).current_plan, null);
 });
 
 test("pages stay listed when the room is closed", async () => {
