@@ -1,9 +1,8 @@
 # Build a page the human will actually read
 
-Agent Room pages exist for one reason: a person cannot read a 50-page plan, and a skimmed
-plan hides the one thing that mattered. So a page puts **the decisions first**, a **short
-summary** second, and **detail behind tabs** last. The human can answer in a minute and
-read deeper only if they choose to.
+A reviewer needs context before choosing. Start with a title and one sentence, show a
+task-specific chart, then ask the questions it helps answer. Keep supporting evidence
+behind tabs. Every plan and approval page follows this order, including rollout approvals.
 
 You write one `.html` file and attach it. No browser, no export step, no Python.
 
@@ -13,7 +12,7 @@ You write one `.html` file and attach it. No browser, no export step, no Python.
    have none, this is a read-only page: use `templates/diagram-starter.html`.
 2. **Copy a template.** Decisions needed: `templates/decision-page.html`. Just showing
    something: `templates/diagram-starter.html`. Replace every `REPLACE`.
-3. **Draw the diagram** (only if it helps a decision). Pick the type below, read its guide
+3. **Draw the required chart before the questions.** Pick the type below, read its guide
    in `guides/`, and write the SVG inline.
 4. **Check it** against the rules below. The room rejects a bad page with a plain error;
    fix the named problem and attach again.
@@ -24,9 +23,10 @@ You write one `.html` file and attach it. No browser, no export step, no Python.
 | Order | Block | Rule |
 |---|---|---|
 | 1 | Title + one-line summary | Say what you need and what waiting costs. |
-| 2 | **Decisions** (the form) | 2 to 6 questions. Recommended option labeled. |
-| 3 | What you need to know | 3 bullets max: recommendation, biggest risk, what changes. |
-| 4 | Detail tabs | Diagram, options table, risks, evidence. Optional reading. |
+| 2 | **Chart** | Show the process or trade-off on initial load, before the form. |
+| 3 | **Decisions** (the form) | 2 to 6 questions. Recommended option labeled. |
+| 4 | What you need to know | 3 bullets max: recommendation, biggest risk, what changes. |
+| 5 | Detail tabs | Options table, risks, evidence. Optional reading. |
 
 Every decision must be answerable **without reading the detail**. If it cannot, the
 question is wrong: split it or add the missing fact to the legend.
@@ -142,6 +142,7 @@ then `Notes — ...` if they wrote any.
 
 ## Before you send: 30-second check
 
+- [ ] Is a task-specific chart visible above the first question on desktop and phone, outside tabs and collapsed sections?
 - [ ] Could the human answer every decision without opening a tab?
 - [ ] 6 or fewer questions? Each has a recommended option and its cost?
 - [ ] Every `REPLACE` gone, including inside the `<title>` and the SVG `<desc>`?

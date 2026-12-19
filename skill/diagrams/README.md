@@ -6,7 +6,7 @@ browser and no export step.
 | File | What it is |
 |---|---|
 | `AUTHORING.md` | **Start here.** The 5 steps, page shape, form contract, what the room accepts, which diagram to use. |
-| `templates/decision-page.html` | Decisions first, short summary, detail behind CSS-only tabs, one inline diagram. |
+| `templates/decision-page.html` | Visible chart first, followed by decisions, a short summary and optional detail tabs. |
 | `templates/diagram-starter.html` | A read-only page with one inline SVG diagram. |
 | `guides/type-*.md` | How to draw each diagram type (54 guides). |
 | `style-guide.md`, `layout-budget.md`, `primitives-core.md`, `output-spec.md`, `primitive-annotation.md` | Shared drawing rules. |

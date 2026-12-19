@@ -73,13 +73,13 @@
     border-bottom: 4px solid transparent; margin-bottom: -2px;
   }
   .panels > section { display: none; }
-  #t1:checked ~ .tablist label[for=t1], #t2:checked ~ .tablist label[for=t2], #t3:checked ~ .tablist label[for=t3] {
+  #t2:checked ~ .tablist label[for=t2], #t3:checked ~ .tablist label[for=t3] {
     color: var(--ink); border-bottom-color: var(--accent);
   }
-  #t1:focus-visible ~ .tablist label[for=t1], #t2:focus-visible ~ .tablist label[for=t2], #t3:focus-visible ~ .tablist label[for=t3] {
+  #t2:focus-visible ~ .tablist label[for=t2], #t3:focus-visible ~ .tablist label[for=t3] {
     outline: 3px solid var(--focus); outline-offset: 2px;
   }
-  #t1:checked ~ .panels #p1, #t2:checked ~ .panels #p2, #t3:checked ~ .panels #p3 { display: block; }
+  #t2:checked ~ .panels #p2, #t3:checked ~ .panels #p3 { display: block; }
 
   .diagram { overflow-x: auto; margin: 0 0 12px; }
   .diagram svg { display: block; width: 100%; height: auto; }
@@ -104,10 +104,83 @@
 <header>
   <p class="eyebrow">Example · decision page</p>
   <h1>Start using decision pages for approvals?</h1>
-  <p class="lede">Agents can now send you one page with the decisions first, instead of a long plan. Three choices set how we roll it out. Nothing here is live until you confirm.</p>
+  <p class="lede">The chart shows how a decision page carries your answers back to the agent. Three choices set how we roll it out. Nothing here is live until you confirm.</p>
 </header>
 
 <main>
+<section class="card" id="plan-chart"><h2>How a decision reaches the agent</h2>
+        <div class="diagram">
+          <svg class="wide" viewBox="0 0 680 330" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="dg-title dg-desc">
+            <title id="dg-title">Before and after decision pages</title>
+            <desc id="dg-desc">Before: an agent sends a long plan, you skim it and may miss something. After: the agent sends a page with chart first, you answer and confirm, and the agent continues.</desc>
+            <defs>
+              <marker id="ar" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon class="d-arrow" points="0 0, 8 3, 0 6"/></marker>
+            </defs>
+            <text class="d-sub" x="20" y="28">TODAY</text>
+            <line class="d-line" x1="190" y1="60" x2="248" y2="60" marker-end="url(#ar)"/>
+            <line class="d-line" x1="420" y1="60" x2="478" y2="60" marker-end="url(#ar)"/>
+            <rect class="d-node" x="20" y="30" width="170" height="60" rx="10"/>
+            <text class="d-text" x="105" y="66" text-anchor="middle">Long plan sent</text>
+            <rect class="d-node" x="250" y="30" width="170" height="60" rx="10"/>
+            <text class="d-text" x="335" y="66" text-anchor="middle">You skim it</text>
+            <rect class="d-node" x="480" y="30" width="180" height="60" rx="10"/>
+            <text class="d-text" x="570" y="58" text-anchor="middle">Something missed</text>
+            <text class="d-sub" x="570" y="76" text-anchor="middle">found later</text>
+
+            <text class="d-sub" x="20" y="148">WITH DECISION PAGES</text>
+            <line class="d-line" x1="160" y1="210" x2="188" y2="210" marker-end="url(#ar)"/>
+            <line class="d-line" x1="340" y1="210" x2="368" y2="210" marker-end="url(#ar)"/>
+            <line class="d-line" x1="500" y1="210" x2="528" y2="210" marker-end="url(#ar)"/>
+            <rect class="d-node" x="20" y="170" width="140" height="80" rx="10"/>
+            <text class="d-text" x="90" y="206" text-anchor="middle">Page sent</text>
+            <text class="d-sub" x="90" y="226" text-anchor="middle">chart first</text>
+            <rect class="d-focus" x="190" y="170" width="150" height="80" rx="10"/>
+            <text class="d-text" x="265" y="206" text-anchor="middle">You answer</text>
+            <text class="d-sub" x="265" y="226" text-anchor="middle">taps and notes</text>
+            <rect class="d-node" x="370" y="170" width="130" height="80" rx="10"/>
+            <text class="d-text" x="435" y="206" text-anchor="middle">Room shows</text>
+            <text class="d-sub" x="435" y="226" text-anchor="middle">your choices</text>
+            <rect class="d-node" x="530" y="170" width="130" height="80" rx="10"/>
+            <text class="d-text" x="595" y="206" text-anchor="middle">You confirm</text>
+            <text class="d-sub" x="595" y="226" text-anchor="middle">agent continues</text>
+            <text class="d-sub" x="20" y="290">Highlighted: your decision.</text>
+          </svg>
+          <svg class="narrow" viewBox="0 0 320 680" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="dgn-title dgn-desc">
+  <title id="dgn-title">Before and after decision pages</title>
+  <desc id="dgn-desc">Before: an agent sends a long plan, you skim it and may miss something. After: the agent sends a page with chart first, you answer and confirm, and the agent continues.</desc>
+  <defs>
+    <marker id="arn" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon class="d-arrow" points="0 0, 8 3, 0 6"/></marker>
+  </defs>
+  <text class="d-sub" x="30" y="22">TODAY</text>
+  <rect class="d-node" x="30" y="34" width="260" height="56" rx="10"/>
+    <text class="d-text" x="160" y="67" text-anchor="middle">Long plan sent</text>
+  <line class="d-line" x1="160" y1="90" x2="160" y2="116" marker-end="url(#arn)"/>
+  <rect class="d-node" x="30" y="118" width="260" height="56" rx="10"/>
+    <text class="d-text" x="160" y="151" text-anchor="middle">You skim it</text>
+  <line class="d-line" x1="160" y1="174" x2="160" y2="200" marker-end="url(#arn)"/>
+  <rect class="d-node" x="30" y="202" width="260" height="56" rx="10"/>
+    <text class="d-text" x="160" y="228" text-anchor="middle">Something missed</text>
+    <text class="d-sub" x="160" y="246" text-anchor="middle">found later</text>
+  <text class="d-sub" x="30" y="300">WITH DECISION PAGES</text>
+  <rect class="d-node" x="30" y="314" width="260" height="56" rx="10"/>
+    <text class="d-text" x="160" y="340" text-anchor="middle">Page sent</text>
+    <text class="d-sub" x="160" y="358" text-anchor="middle">chart first</text>
+  <line class="d-line" x1="160" y1="370" x2="160" y2="396" marker-end="url(#arn)"/>
+  <rect class="d-focus" x="30" y="398" width="260" height="56" rx="10"/>
+    <text class="d-text" x="160" y="424" text-anchor="middle">You answer</text>
+    <text class="d-sub" x="160" y="442" text-anchor="middle">taps and notes</text>
+  <line class="d-line" x1="160" y1="454" x2="160" y2="480" marker-end="url(#arn)"/>
+  <rect class="d-node" x="30" y="482" width="260" height="56" rx="10"/>
+    <text class="d-text" x="160" y="515" text-anchor="middle">Room shows your choices</text>
+  <line class="d-line" x1="160" y1="538" x2="160" y2="564" marker-end="url(#arn)"/>
+  <rect class="d-node" x="30" y="566" width="260" height="56" rx="10"/>
+    <text class="d-text" x="160" y="592" text-anchor="middle">You confirm</text>
+    <text class="d-sub" x="160" y="610" text-anchor="middle">agent continues</text>
+  <text class="d-sub" x="30" y="662">Highlighted: your decision.</text>
+</svg>
+        </div>
+        <p class="hint">On a wide screen read each row left to right; on a phone read top to bottom. With decision pages your side is short: answer, check, confirm.</p>
+</section>
 
 <section class="card act" id="decisions" aria-labelledby="decisions-h">
   <h2 id="decisions-h"><span class="badge need">NEEDS YOU</span> 3 decisions</h2>
@@ -148,102 +221,28 @@
   <ul class="short">
     <li><span class="badge rec">RECOMMENDED</span> Pages for long plans, deployed after you have tried one on your phone.</li>
     <li><span class="badge risk">RISK</span> An agent-written page can look like something it is not. The room labels it and shows your choices back before sending, so the page cannot answer for you.</li>
-    <li>If you approve, long plans reach you as a page: decisions first, a short summary, detail behind tabs.</li>
+    <li>If you approve, long plans reach you as a page: chart first, then choices and a short summary, detail behind tabs.</li>
   </ul>
 </section>
 
 <section class="card" id="detail" aria-labelledby="detail-h">
   <h2 id="detail-h">Detail (optional reading)</h2>
   <div class="tabs">
-    <input type="radio" name="tab" id="t1" checked>
-    <input type="radio" name="tab" id="t2">
+    <input type="radio" name="tab" id="t2" checked>
     <input type="radio" name="tab" id="t3">
     <div class="tablist">
-      <label for="t1">Diagram</label>
       <label for="t2">What is in it</label>
       <label for="t3">Risks</label>
     </div>
     <div class="panels">
 
-      <section id="p1">
-        <div class="diagram">
-          <svg class="wide" viewBox="0 0 680 330" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="dg-title dg-desc">
-            <title id="dg-title">Before and after decision pages</title>
-            <desc id="dg-desc">Before: an agent sends a long plan, you skim it and may miss something. After: the agent sends a page with decisions first, you answer and confirm, and the agent continues.</desc>
-            <defs>
-              <marker id="ar" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon class="d-arrow" points="0 0, 8 3, 0 6"/></marker>
-            </defs>
-            <text class="d-sub" x="20" y="28">TODAY</text>
-            <line class="d-line" x1="190" y1="60" x2="248" y2="60" marker-end="url(#ar)"/>
-            <line class="d-line" x1="420" y1="60" x2="478" y2="60" marker-end="url(#ar)"/>
-            <rect class="d-node" x="20" y="30" width="170" height="60" rx="10"/>
-            <text class="d-text" x="105" y="66" text-anchor="middle">Long plan sent</text>
-            <rect class="d-node" x="250" y="30" width="170" height="60" rx="10"/>
-            <text class="d-text" x="335" y="66" text-anchor="middle">You skim it</text>
-            <rect class="d-node" x="480" y="30" width="180" height="60" rx="10"/>
-            <text class="d-text" x="570" y="58" text-anchor="middle">Something missed</text>
-            <text class="d-sub" x="570" y="76" text-anchor="middle">found later</text>
 
-            <text class="d-sub" x="20" y="148">WITH DECISION PAGES</text>
-            <line class="d-line" x1="160" y1="210" x2="188" y2="210" marker-end="url(#ar)"/>
-            <line class="d-line" x1="340" y1="210" x2="368" y2="210" marker-end="url(#ar)"/>
-            <line class="d-line" x1="500" y1="210" x2="528" y2="210" marker-end="url(#ar)"/>
-            <rect class="d-node" x="20" y="170" width="140" height="80" rx="10"/>
-            <text class="d-text" x="90" y="206" text-anchor="middle">Page sent</text>
-            <text class="d-sub" x="90" y="226" text-anchor="middle">decisions first</text>
-            <rect class="d-focus" x="190" y="170" width="150" height="80" rx="10"/>
-            <text class="d-text" x="265" y="206" text-anchor="middle">You answer</text>
-            <text class="d-sub" x="265" y="226" text-anchor="middle">taps and notes</text>
-            <rect class="d-node" x="370" y="170" width="130" height="80" rx="10"/>
-            <text class="d-text" x="435" y="206" text-anchor="middle">Room shows</text>
-            <text class="d-sub" x="435" y="226" text-anchor="middle">your choices</text>
-            <rect class="d-node" x="530" y="170" width="130" height="80" rx="10"/>
-            <text class="d-text" x="595" y="206" text-anchor="middle">You confirm</text>
-            <text class="d-sub" x="595" y="226" text-anchor="middle">agent continues</text>
-            <text class="d-sub" x="20" y="290">Highlighted: your decision.</text>
-          </svg>
-          <svg class="narrow" viewBox="0 0 320 680" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="dgn-title dgn-desc">
-  <title id="dgn-title">Before and after decision pages</title>
-  <desc id="dgn-desc">Before: an agent sends a long plan, you skim it and may miss something. After: the agent sends a page with decisions first, you answer and confirm, and the agent continues.</desc>
-  <defs>
-    <marker id="arn" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon class="d-arrow" points="0 0, 8 3, 0 6"/></marker>
-  </defs>
-  <text class="d-sub" x="30" y="22">TODAY</text>
-  <rect class="d-node" x="30" y="34" width="260" height="56" rx="10"/>
-    <text class="d-text" x="160" y="67" text-anchor="middle">Long plan sent</text>
-  <line class="d-line" x1="160" y1="90" x2="160" y2="116" marker-end="url(#arn)"/>
-  <rect class="d-node" x="30" y="118" width="260" height="56" rx="10"/>
-    <text class="d-text" x="160" y="151" text-anchor="middle">You skim it</text>
-  <line class="d-line" x1="160" y1="174" x2="160" y2="200" marker-end="url(#arn)"/>
-  <rect class="d-node" x="30" y="202" width="260" height="56" rx="10"/>
-    <text class="d-text" x="160" y="228" text-anchor="middle">Something missed</text>
-    <text class="d-sub" x="160" y="246" text-anchor="middle">found later</text>
-  <text class="d-sub" x="30" y="300">WITH DECISION PAGES</text>
-  <rect class="d-node" x="30" y="314" width="260" height="56" rx="10"/>
-    <text class="d-text" x="160" y="340" text-anchor="middle">Page sent</text>
-    <text class="d-sub" x="160" y="358" text-anchor="middle">decisions first</text>
-  <line class="d-line" x1="160" y1="370" x2="160" y2="396" marker-end="url(#arn)"/>
-  <rect class="d-focus" x="30" y="398" width="260" height="56" rx="10"/>
-    <text class="d-text" x="160" y="424" text-anchor="middle">You answer</text>
-    <text class="d-sub" x="160" y="442" text-anchor="middle">taps and notes</text>
-  <line class="d-line" x1="160" y1="454" x2="160" y2="480" marker-end="url(#arn)"/>
-  <rect class="d-node" x="30" y="482" width="260" height="56" rx="10"/>
-    <text class="d-text" x="160" y="515" text-anchor="middle">Room shows your choices</text>
-  <line class="d-line" x1="160" y1="538" x2="160" y2="564" marker-end="url(#arn)"/>
-  <rect class="d-node" x="30" y="566" width="260" height="56" rx="10"/>
-    <text class="d-text" x="160" y="592" text-anchor="middle">You confirm</text>
-    <text class="d-sub" x="160" y="610" text-anchor="middle">agent continues</text>
-  <text class="d-sub" x="30" y="662">Highlighted: your decision.</text>
-</svg>
-        </div>
-        <p class="hint">On a wide screen read each row left to right; on a phone read top to bottom. With decision pages your side is short: answer, check, confirm.</p>
-      </section>
 
       <section id="p2">
         <table>
           <thead><tr><th scope="col">Part</th><th scope="col">What it does</th></tr></thead>
           <tbody>
-            <tr><td>Decisions first</td><td>Radio buttons and tick boxes at the top; no reading needed to answer.</td></tr>
+            <tr><td>Chart first</td><td>See the workflow before choosing how to roll it out.</td></tr>
             <tr><td>Summary</td><td>Three bullets: what we recommend, the main risk, what changes.</td></tr>
             <tr><td>Detail tabs</td><td>Diagram, options and risks, only if you want them.</td></tr>
             <tr><td>Confirmation</td><td>The room, not the page, shows your choices and sends them after you confirm.</td></tr>

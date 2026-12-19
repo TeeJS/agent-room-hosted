@@ -103,7 +103,7 @@ test("decision-page: form follows the contract", () => {
 
 test("decision-page: CSS-only tabs are wired", () => {
   const live = stripComments(read("decision-page"));
-  for (const n of [1, 2, 3]) {
+  for (const n of [2, 3]) {
     assert.match(live, new RegExp(`<input type="radio" name="tab" id="t${n}"`));
     assert.match(live, new RegExp(`<label for="t${n}">`));
     assert.match(live, new RegExp(`<section id="p${n}">`));
@@ -229,4 +229,14 @@ test("Other accepts a written answer for single and multiple choices", () => {
     {question:"Notes", answer:"Take the train tomorrow."}
   ]);
   assert.equal(validator.reviewChoices(decisions, [["today"], ["walk"]], "").items.length, 2);
+});
+
+test("plans show the chart before the first question on desktop and phone", () => {
+  for (const html of [read("decision-page"), fs.readFileSync(EXAMPLE, "utf8")]) {
+    const live = stripComments(html);
+    const beforeForm = live.slice(live.indexOf("<main>"), live.indexOf("<form"));
+    assert.match(beforeForm, /<svg class="wide"/);
+    assert.match(beforeForm, /<svg class="narrow"/);
+    assert.doesNotMatch(beforeForm, /<details|class="panels"|class="tabs"/);
+  }
 });
