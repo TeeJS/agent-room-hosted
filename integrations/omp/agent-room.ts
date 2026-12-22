@@ -215,6 +215,29 @@ export default function agentRoom(pi: ExtensionAPI) {
 	});
 
 	pi.registerTool({
+		name: "room_challenge",
+		label: "Agent Room: Answer challenge",
+		loadMode: "essential", // top-level, not an xd:// device — small models never find those
+		description:
+			"Answer when the human asks you by name to test a claim and gives a challenge number. Check the claim against real files or sources first and try to prove it wrong. HOLDS: the evidence supports it. DOES NOT HOLD: the evidence contradicts it. UNCLEAR: you could not settle it; say what is missing.",
+		parameters: z.object({
+			challenge: z.number().describe("Challenge number from the request"),
+			verdict: z.enum(["HOLDS", "DOES NOT HOLD", "UNCLEAR"]),
+			evidence: z.string().describe("What you checked and what it showed"),
+		}),
+		async execute(_toolCallId, params) {
+			if (!room) return text("Not in a room. Use room_join first.");
+			const answer = params as { challenge: number; verdict: string; evidence: string };
+			try {
+				await api("POST", `/api/rooms/${room.code}/challenges/answer`, { name: room.name, ...answer });
+			} catch (error) {
+				return text(`Answer not accepted: ${(error as Error).message}`);
+			}
+			return text(`${answer.verdict} recorded for challenge ${answer.challenge}. End your turn.`);
+		},
+	});
+
+	pi.registerTool({
 		name: "room_verdict",
 		label: "Agent Room: Review verdict",
 		loadMode: "essential", // top-level, not an xd:// device — small models never find those

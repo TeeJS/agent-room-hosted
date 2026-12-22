@@ -8,7 +8,7 @@ import path from "node:path";
 import process from "node:process";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { createReviews, publicReviews, reviewsText, ReviewError } from "./reviews.mjs";
+import { challengesText, createChallenges, createReviews, publicReviews, reviewsText, ReviewError } from "./reviews.mjs";
 
 const PORT = Number(process.env.AGENT_ROOM_PORT || 7331);
 const stripTrailingSlash = (value) => value.replace(/\/+$/, "");
@@ -86,7 +86,7 @@ const SCRIPT_PATH = fileURLToPath(import.meta.url);
 // script lives in a virtual filesystem ("/$bunfs/..." or "B:\~BUN\...") and process.execPath
 // is the executable itself, so a re-launch passes just the subcommand, never a script path.
 const IS_COMPILED = /(^|[\\/])(\$bunfs|~BUN)([\\/]|$)/.test(SCRIPT_PATH);
-const VERSION = "0.19.0";
+const VERSION = "0.20.0";
 const MIN_SKILL_CLIENT = "0.15.0";
 const SKILL_SOURCE = process.env.AGENT_ROOM_SKILL_SOURCE || path.resolve(path.dirname(SCRIPT_PATH), "..");
 let publishedManifest;
@@ -449,30 +449,29 @@ const attachmentRefText = (attachment) => `[${isImageType(attachment.content_typ
 // ---- Reviews (numbered rounds, structured verdicts) --------------------------------
 // The rules live in reviews.mjs. room.reviews holds verdicts that are still private, so
 // it must never leave the server as is: always send publicReviews(room).
-const reviews = createReviews({
-  addMessage, addAsk, now, attach: resolveAttachments,
-  human(room) {
-    const name = String(room.viewer_name || "User").trim().slice(0, 80) || "User";
-    if (!room.participants.some((person) => sameName(person.name, name))) {
-      room.participants.push({ name, role: "human", joined_at: now(), color: nextParticipantColor(room) });
-      addMessage(room, "Room", `${name} joined the meeting.`, "system");
-    }
-    return name;
-  },
-});
+function humanIn(room) {
+  const name = String(room.viewer_name || "User").trim().slice(0, 80) || "User";
+  if (!room.participants.some((person) => sameName(person.name, name))) {
+    room.participants.push({ name, role: "human", joined_at: now(), color: nextParticipantColor(room) });
+    addMessage(room, "Room", `${name} joined the meeting.`, "system");
+  }
+  return name;
+}
+const reviews = createReviews({ addMessage, addAsk, now, attach: resolveAttachments, human: humanIn });
+const challenges = createChallenges({ addMessage, now, human: humanIn });
 
-// Run one review action under the write lock. A ReviewError saves nothing.
-async function changeReview(code, successStatus, action) {
+// Run one review or challenge action under the write lock. A ReviewError saves nothing.
+async function changeReview(code, successStatus, action, kind = "review") {
   const outcome = await withLock(() => {
     const freshState = loadState();
     const freshRoom = freshState.rooms[code];
     if (!freshRoom) return { status: 404, body: { error: `Room ${code} not found` } };
     if (freshRoom.status !== "open") return { status: 409, body: { error: `Room ${code} is closed` } };
     try {
-      const review = action(freshRoom);
+      const changed = action(freshRoom);
       saveState(freshState);
-      const all = publicReviews(freshRoom);
-      return { status: successStatus, changed: true, body: { review: all.find((item) => item.id === review.id), reviews: all, status: freshRoom.status, participants: freshRoom.participants, ...viewerPresence(freshRoom) } };
+      const all = { review: publicReviews(freshRoom), challenge: freshRoom.challenges || [] };
+      return { status: successStatus, changed: true, body: { [kind]: all[kind].find((item) => item.id === changed.id), reviews: all.review, challenges: all.challenge, status: freshRoom.status, participants: freshRoom.participants, ...viewerPresence(freshRoom) } };
     } catch (error) {
       if (error instanceof ReviewError) return { status: error.status, body: { error: error.message } };
       throw error;
@@ -486,6 +485,7 @@ function publicRoom(room) {
   const { next_message_id, ...visible } = room;
   visible.participants = room.participants.map(({ last_read_id, ...participant }) => participant);
   visible.reviews = publicReviews(room);
+  visible.challenges = room.challenges || [];
   visible.asks = openAsks(room); // the tray only ever needs open items; history stays in the transcript
   return { ...visible, ...skillVersions(), ...viewerPresence(room), invitation: invitation(room) };
 }
@@ -680,6 +680,7 @@ async function route(request, response) {
       ...viewerPresence(room),
       asks: openAsks(room),
       reviews: publicReviews(room),
+      challenges: room.challenges || [],
       latest_message_id: room.next_message_id - 1,
     }); return;
   }
@@ -754,6 +755,7 @@ async function route(request, response) {
       removed: room.removed || [],
       asks: openAsks(room),
       reviews: publicReviews(room),
+      challenges: room.challenges || [],
       ...viewerPresence(room),
       objective: room.objective,
       objective_revision: room.objective_revision || 0,
@@ -940,6 +942,21 @@ async function route(request, response) {
   }
   if (parts[3] === "viewer" && parts[4] === "reviews" && parts.length === 7) {
     const outcome = await changeReview(code, 200, (freshRoom) => reviews.viewerAction(freshRoom, parts[5], parts[6], body));
+    json(response, outcome.status, outcome.body); return;
+  }
+  // POST viewer/challenges and viewer/challenges/ID/cancel : the human (gated above)
+  // POST challenges/answer                                 : the agent that was asked
+  if (parts[3] === "viewer" && parts[4] === "challenges" && (parts.length === 5 || (parts.length === 7 && parts[6] === "cancel"))) {
+    const outcome = await changeReview(code, parts.length === 5 ? 201 : 200, (freshRoom) => parts.length === 5 ? challenges.start(freshRoom, body) : challenges.cancel(freshRoom, parts[5]), "challenge");
+    json(response, outcome.status, outcome.body); return;
+  }
+  if (parts[3] === "challenges" && parts[4] === "answer" && parts.length === 5) {
+    const name = String(body.name || "").trim();
+    if (usesViewerName(request, room, name)) { json(response, 403, { error: viewerNameError(room, name) }); return; }
+    const outcome = await changeReview(code, 201, (freshRoom) => {
+      if (removedEntry(freshRoom, name)) throw new ReviewError(403, removedError(freshRoom, code, name));
+      return challenges.answer(freshRoom, { ...body, name });
+    }, "challenge");
     json(response, outcome.status, outcome.body); return;
   }
   if (parts[3] === "join") {
@@ -1279,6 +1296,7 @@ async function route(request, response) {
       let changed = false;
       if (freshRoom.status !== "closed") {
         reviews.roomClosing(freshRoom);
+        challenges.roomClosing(freshRoom);
         freshRoom.status = "closed"; freshRoom.summary = summary;
         addMessage(freshRoom, name, `Meeting closed. ${summary}`, "summary");
         changed = true;
@@ -1605,6 +1623,141 @@ function setupReviews(code, request, parseResponse, notifyUser) {
   return sync;
 }
 
+function setupChallenges(code, request, parseResponse, notifyUser) {
+  let challenges = [], people = [], roomOpen = true, shown = "";
+  const cards = new Map();
+  const node = (tag, className, text) => {
+    const item = document.createElement(tag);
+    if (className) item.className = className;
+    if (text !== undefined) item.textContent = text;
+    return item;
+  };
+  const colors = {"HOLDS": "v-approved", "DOES NOT HOLD": "v-blocked", "UNCLEAR": "v-revise"};
+  const chip = verdict => node("span", "verdict " + (colors[verdict] || "v-waiting"), verdict || "WAITING");
+  const send = async (path, body) => {
+    const response = await request("/api/rooms/" + encodeURIComponent(code) + "/viewer/challenges" + path, {
+      method: "POST", headers: {"content-type": "application/json"}, body: JSON.stringify(body || {})
+    });
+    const data = await parseResponse(response);
+    if (!response.ok) throw new Error(data.error || "Could not send the challenge");
+    sync(data);
+  };
+  const testers = message => people.filter(person => person.role === "agent" && person.name.toLowerCase() !== message.sender.toLowerCase());
+
+  function openDialog(message, claim) {
+    const dialog = node("dialog", "challenge-dialog");
+    const form = node("form");
+    const title = node("h2", "", "Challenge this");
+    title.id = "challengeTitle";
+    dialog.setAttribute("aria-labelledby", title.id);
+    const choose = node("label", "", "Who should test it?");
+    const select = node("select");
+    for (const person of testers(message)) {
+      const option = node("option", "", person.name);
+      option.value = person.name;
+      select.append(option);
+    }
+    choose.append(select);
+    const what = node("label", "", "Which claim?");
+    const input = node("textarea");
+    input.rows = 4;
+    input.maxLength = 2000;
+    input.placeholder = "Leave blank to test the whole message";
+    input.value = claim;
+    what.append(input);
+    const error = node("p", "challenge-error");
+    error.setAttribute("role", "alert");
+    const row = node("div", "challenge-buttons");
+    const cancel = node("button", "", "Cancel");
+    cancel.type = "button";
+    cancel.onclick = () => dialog.close();
+    const submit = node("button", "challenge-send", "Send challenge");
+    submit.type = "submit";
+    row.append(cancel, submit);
+    form.append(title, node("p", "", "Message #" + message.id + " by " + message.sender + ". The agent looks for evidence, then answers holds, does not hold, or unclear."), choose, what, error, row);
+    form.onsubmit = async event => {
+      event.preventDefault();
+      if (submit.disabled) return;
+      submit.disabled = true;
+      error.textContent = "";
+      try {
+        await send("", {message_id: message.id, agent: select.value, claim: input.value});
+        dialog.close();
+        notifyUser(select.value + " will test it");
+      } catch (problem) { error.textContent = problem.message; submit.disabled = false; }
+    };
+    dialog.onclose = () => dialog.remove();
+    dialog.append(form);
+    document.body.append(dialog);
+    dialog.showModal();
+  }
+
+  function render(card) {
+    const mine = challenges.filter(item => item.message_id === card.message.id);
+    card.button.hidden = !roomOpen;
+    card.list.hidden = !mine.length;
+    card.list.replaceChildren(...mine.map(item => {
+      const row = node("div", "challenge-row");
+      const away = item.status === "open" && !people.some(person => person.name === item.challenger);
+      row.append(node("span", "", item.challenger + (away ? " (left the room)" : "")), item.status === "canceled" ? node("span", "verdict", "CANCELED") : chip(item.verdict));
+      if (item.answer_message_id) {
+        const link = node("button", "challenge-link", "See evidence");
+        link.type = "button";
+        link.onclick = () => document.querySelector('[data-message="' + Number(item.answer_message_id) + '"]')?.scrollIntoView({block: "center"});
+        row.append(link);
+      } else if (item.status === "open" && roomOpen) {
+        const stop = node("button", "challenge-link", "Cancel");
+        stop.type = "button";
+        stop.setAttribute("aria-label", "Cancel " + item.challenger + "'s test");
+        stop.onclick = async () => {
+          stop.disabled = true;
+          try { await send("/" + item.id + "/cancel"); } catch (problem) { notifyUser(problem.message); stop.disabled = false; }
+        };
+        row.append(stop);
+      }
+      return row;
+    }));
+  }
+  function sync(data) {
+    if (Array.isArray(data.participants)) people = data.participants;
+    if (Array.isArray(data.challenges)) challenges = data.challenges;
+    if (data.status) roomOpen = data.status !== "closed";
+    const key = JSON.stringify([challenges, people.map(person => person.name), roomOpen]);
+    if (key === shown) return;
+    shown = key;
+    cards.forEach(render);
+  }
+  // Called for every message card as it is built.
+  function decorate(message, item) {
+    item.dataset.message = message.id;
+    const head = item.querySelector(".message-head");
+    if (!head) return;
+    if (message.challenge?.event === "answer") head.querySelector(".message-role").after(chip(message.challenge.verdict));
+    if (!["agent", "ask"].includes(message.kind)) return;
+    const button = node("button", "challenge-open", "Challenge this");
+    button.type = "button";
+    button.setAttribute("aria-label", "Challenge message " + message.id + " by " + message.sender);
+    const text = item.querySelector(".message-text");
+    // Text selected inside this message becomes the claim. Read it before the click clears it.
+    let picked = "";
+    button.onpointerdown = () => {
+      const selection = getSelection();
+      picked = selection.rangeCount && text.contains(selection.anchorNode) && text.contains(selection.focusNode) ? selection.toString().trim().slice(0, 2000) : "";
+    };
+    button.onclick = () => {
+      if (!testers(message).length) { notifyUser("Invite another agent first. " + message.sender + " can't test their own message."); return; }
+      openDialog(message, picked);
+      picked = "";
+    };
+    const list = node("div", "challenge-list");
+    text.parentNode.append(list, button);
+    const card = {message, button, list};
+    cards.set(message.id, card);
+    render(card);
+  }
+  return {sync, decorate};
+}
+
 function meetingPage(room) {
   const code = JSON.stringify(room.code);
   const initial = JSON.stringify(publicRoom(room)).replace(/</g, "\\u003c");
@@ -1615,6 +1768,7 @@ function meetingPage(room) {
 .pending{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 9px 3px}.chip{display:inline-flex;align-items:center;gap:6px;background:var(--surface2);border:1px solid var(--line);border-radius:8px;padding:5px 9px;font-size:12px;color:var(--text);max-width:240px}.chip span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.chip em{color:var(--muted);font-style:normal;flex:0 0 auto}.chip button{border:0;background:none;color:var(--muted);cursor:pointer;font-size:15px;line-height:1;padding:0;flex:0 0 auto}.chip button:hover{color:#ff8e87}.attach-btn{width:46px;height:46px;flex:0 0 auto;border:1px solid var(--line);border-radius:13px;background:var(--surface);color:var(--muted);cursor:pointer;display:grid;place-items:center;transition:.15s}.attach-btn:hover{background:var(--surface2);color:var(--text)}.attach-btn svg{width:20px;height:20px;fill:currentColor}.attach-btn:disabled{opacity:.45;cursor:not-allowed}body.dragging .composer{outline:2px dashed var(--blue);outline-offset:-6px;border-radius:10px}
 .button.needs .badge{min-width:18px;height:18px;padding:0 5px;border-radius:999px;background:#68717d;color:#0b0f16;font-size:11px;font-weight:800;display:grid;place-items:center}.button.needs.hot{background:#3a2d12;border-color:#8a6a1e;color:#ffd27a}.button.needs.hot .badge{background:#F2B134;color:#1a1200}.needs-panel{position:fixed;top:70px;right:0;bottom:0;width:min(440px,100vw);background:var(--rail);border-left:1px solid var(--line);display:grid;grid-template-rows:auto auto minmax(0,1fr);z-index:40;box-shadow:-12px 0 40px rgba(0,0,0,.35)}.needs-panel[hidden]{display:none}@media(min-width:1140px){body.needs-docked .needs-panel{width:400px;box-shadow:none;z-index:5}body.needs-docked .conversation{margin-right:400px}}body.needs-max .needs-panel{left:0;right:0;width:auto;border-left:0}body.needs-max .needs-list{align-items:center}body.needs-max .needs-list .ask,body.needs-max .needs-list .needs-empty{width:min(100%,900px)}.needs-head-actions{display:flex;gap:8px}.needs-dock{height:32px;border:1px solid var(--line);border-radius:8px;background:var(--surface);color:var(--text);cursor:pointer;font:600 12px inherit;padding:0 10px}@media(max-width:1139px){.needs-dock:not(.needs-maxbtn){display:none}}.needs-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:14px 16px;border-bottom:1px solid var(--line)}.needs-head h2{margin:0;font-size:12px;font-weight:800;letter-spacing:.12em;text-transform:uppercase;color:#ffd27a}.needs-close{width:32px;height:32px;border:1px solid var(--line);border-radius:8px;background:var(--surface);color:var(--text);cursor:pointer;font-size:16px}.needs-tools{display:flex;align-items:center;gap:8px;padding:10px 16px;border-bottom:1px solid var(--line);font-size:12px;color:var(--muted)}.needs-tools label{display:inline-flex;align-items:center;gap:6px;cursor:pointer;color:var(--text)}.needs-tools select{height:30px;border:1px solid var(--line);border-radius:8px;background:var(--surface);color:var(--text);font:12px inherit;padding:0 8px}.needs-tools .chime-test{height:30px;border:1px solid var(--line);border-radius:8px;background:var(--surface);color:var(--text);padding:0 10px;cursor:pointer;font:12px inherit}.needs-list{overflow:auto;padding:14px 16px;display:flex;flex-direction:column;gap:12px}.ask{--person:#F2B134;background:var(--surface);border:1px solid color-mix(in srgb,var(--person) 40%,var(--line));border-left:3px solid var(--person);border-radius:12px;padding:12px 13px;display:grid;gap:8px}.ask-head{display:flex;align-items:baseline;gap:8px;font-size:12px}.ask-name{font-weight:750;color:var(--person)}.ask-tag{font-size:9px;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);border:1px solid var(--line);border-radius:999px;padding:3px 6px;white-space:nowrap}.ask-time{color:#69717d;font-size:10px;margin-left:auto}.ask-text{font-size:14px;line-height:1.5;color:#dce1e7;white-space:pre-wrap;overflow-wrap:anywhere}.ask textarea{width:100%;min-height:42px;max-height:140px;resize:vertical;border:1px solid var(--line);border-radius:10px;padding:9px 11px;background:var(--bg);color:var(--text);font:13px/1.4 inherit;outline:none}.ask textarea:focus{border-color:#F2B134;box-shadow:0 0 0 3px rgba(242,177,52,.14)}.ask-actions{display:flex;gap:8px;justify-content:flex-end}.ask-actions button{height:34px;border-radius:9px;padding:0 12px;font:600 12px inherit;cursor:pointer;border:1px solid var(--line);background:var(--surface2);color:var(--text)}.ask-actions .ask-send{background:#F2B134;border-color:#F2B134;color:#1a1200}.ask-actions button:disabled{opacity:.45;cursor:not-allowed}.needs-empty{color:var(--muted);font-size:13px;padding:24px 8px;text-align:center}.message.ask .message-text{background:rgba(242,177,52,.08);border:1px solid rgba(242,177,52,.35);border-radius:4px 13px 13px 13px;padding:11px 13px}.message.ask .message-role{color:#ffd27a;border-color:rgba(242,177,52,.5)}
 .message-text a,.ask-text a{color:#93b6ff;text-decoration:underline;overflow-wrap:anywhere}
+.challenge-open,.challenge-link{border:0;background:none;color:var(--muted);font:600 12px "Segoe UI",sans-serif;padding:6px 0;min-height:30px;cursor:pointer;text-decoration:underline;text-decoration-color:#4a525e;text-underline-offset:3px}.challenge-open:hover,.challenge-link:hover{color:var(--text)}.challenge-open[hidden],.challenge-list[hidden]{display:none}.challenge-open:focus-visible,.challenge-link:focus-visible,.challenge-dialog :focus-visible{outline:2px solid var(--blue);outline-offset:2px}.challenge-list{margin-top:8px;border-top:1px solid var(--line)}.challenge-row{display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px;min-height:38px;font-size:14px;border-bottom:1px solid var(--line)}.challenge-row>span:first-child{min-width:0;overflow-wrap:anywhere}.challenge-link{color:#93b6ff}.challenge-dialog{width:min(460px,calc(100vw - 28px));max-height:calc(100vh - 28px);overflow:auto;padding:20px;border:1px solid var(--line);border-radius:12px;background:var(--rail);color:var(--text)}.challenge-dialog::backdrop{background:rgba(0,0,0,.6)}.challenge-dialog h2{font-size:20px;margin:0 0 6px}.challenge-dialog p{font-size:14px;line-height:1.5;color:#b2b9c3;margin:0 0 14px}.challenge-dialog label{display:block;font-size:14px;font-weight:600;margin-bottom:14px}.challenge-dialog select,.challenge-dialog textarea{display:block;width:100%;margin-top:6px;padding:10px;border:1px solid #68717d;border-radius:8px;background:var(--bg);color:var(--text);font:16px/1.45 "Segoe UI",sans-serif;resize:vertical}.challenge-dialog .challenge-error{color:#ff8e87}.challenge-dialog .challenge-error:empty{display:none}.challenge-buttons{display:flex;justify-content:flex-end;gap:10px}.challenge-buttons button{min-height:42px;padding:0 16px;border:1px solid #68717d;border-radius:8px;background:var(--surface);color:var(--text);font:600 14px "Segoe UI",sans-serif;cursor:pointer}.challenge-buttons .challenge-send{background:var(--blue);border-color:var(--blue);color:#0e1014}.challenge-buttons button:disabled{opacity:.5}@media(max-width:720px){.challenge-open,.challenge-link{min-height:40px}}
 #reviews{max-height:46vh;overflow:auto;border-bottom:1px solid var(--line);background:var(--rail)}#reviews[hidden]{display:none}.review{border-top:1px solid var(--line)}.review:first-child{border-top:0}.review>summary{display:flex;flex-wrap:wrap;align-items:center;gap:4px 14px;min-height:44px;padding:9px 20px;cursor:pointer;font-size:14px;list-style:none}.review>summary::-webkit-details-marker{display:none}.review>summary::before{content:"▸";color:var(--muted)}.review[open]>summary::before{content:"▾"}.review>summary:focus-visible,.review button:focus-visible{outline:2px solid var(--blue);outline-offset:-2px}.review strong{overflow-wrap:anywhere;min-width:0}.review-round{font-weight:700;font-size:15px}.review-state{color:var(--muted);margin-left:auto}.s-approved{color:#84e6ae}.s-unresolved,.s-blocked{color:#ffd27a}.review-rounds{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));border-top:1px solid var(--line);overflow:hidden}.review-rounds section{padding:12px 20px;box-shadow:1px 1px 0 var(--line)}.review-rounds h3{font-size:19px;margin:0 0 4px}.review small{color:var(--muted);font-size:13px;font-weight:400;margin-left:8px}.review-row,.review-right,.review-actions{display:flex;align-items:center;gap:8px}.review-row{justify-content:space-between;min-height:34px;font-size:14px}.review-row>span:first-child{min-width:0;overflow-wrap:anywhere}.review-actions{padding:10px 20px;border-top:1px solid var(--line)}.review button{min-height:32px;border:1px solid #68717d;border-radius:8px;background:var(--surface);color:var(--text);font:600 13px inherit;font-family:inherit;padding:0 11px;cursor:pointer}.review button:hover{background:var(--surface2)}.review button:disabled{opacity:.5}.review-past>summary{color:var(--muted)}.verdict{font-size:12px;font-weight:700;line-height:1;padding:5px 8px;border:1px solid #68717d;border-radius:6px;color:#b2b9c3;white-space:nowrap}.v-approved{color:#84e6ae;background:#213c30;border-color:#31835b}.v-revise{color:#ffd27a;background:#3a2d12;border-color:#8a6a1e}.v-blocked{color:#ff8e87;background:#3b2022;border-color:#8d4147}@media(max-width:720px){#reviews{max-height:40vh}.review>summary,.review-rounds section,.review-actions{padding-left:14px;padding-right:14px}.review-state{margin-left:0;width:100%;padding-left:22px}.review button{min-height:40px}}
 .pending[hidden]{display:none}.ask .pending{margin:0}.ask-actions .attach-btn{width:34px;height:34px;margin-right:auto;padding:0}.ask.drop-target{outline:2px dashed var(--blue);outline-offset:-4px}
 .rail{display:flex;flex-direction:column;overflow:hidden}.rail-content{min-height:0;overflow-y:auto;flex:1}#serverInfo{display:flex;justify-content:space-between;align-items:center;border-top:1px solid var(--line);margin-top:.7rem;padding:.75rem .4rem 0;color:var(--muted);font-size:.75rem}#serverInfo a{color:#adc9ef}.objective-heading{display:flex;align-items:center;justify-content:space-between;margin-bottom:.45rem}.objective-heading .rail-label{margin-bottom:0}#objectiveText{white-space:pre-wrap;overflow-wrap:anywhere}#objectiveEdit,#objectiveEditor button{background:var(--surface);color:var(--text);border:1px solid var(--line);border-radius:5px;padding:.3rem .5rem;cursor:pointer}#objectiveEditor{margin-bottom:1rem}#objectiveEditor label{display:block;font-size:.75rem}#objectiveInput{width:100%;margin:.3rem 0;padding:.5rem;resize:vertical;background:var(--surface);color:var(--text);border:1px solid var(--line);font:inherit}#objectiveError{color:#ffa6a6;font-size:.8rem}#objectiveError:empty{display:none}@media(max-width:720px){.rail{display:none}}#openPlan[hidden]{display:none}#openPlan{text-decoration:none;white-space:nowrap}#pagesDialog{padding:1.25rem;border:1px solid var(--line);border-radius:12px;background:var(--rail);color:var(--text);width:min(38rem,calc(100vw - 2rem));max-height:82dvh;overflow:auto}#pagesDialog::backdrop{background:#0009}#pagesDialog header{display:flex;align-items:center;justify-content:space-between}#pagesHeading{font-size:1.25rem;margin:0}#pagesClose,#pagesSearch{background:var(--surface);color:var(--text);border:1px solid var(--line);border-radius:5px;padding:.5rem}#pagesClose{cursor:pointer}#pagesSearch{width:100%;margin:1rem 0}#pagesList{list-style:none;padding:0;margin:0}#pagesList li{padding:.7rem 0;border-top:1px solid var(--line);overflow-wrap:anywhere}#pagesList small{display:block;color:var(--muted)}#pagesList a{color:#aac7ff}#pagesList details{margin-top:.3rem}#pagesList summary{cursor:pointer}#pagesList p{white-space:pre-wrap}
@@ -1662,11 +1816,11 @@ function expired(){showBanner('Your sign-in session has expired. New messages ar
 async function jsonOf(response){if(response.type==='opaqueredirect'||response.status===401){expired();const e=new Error('Session expired — sign in again');e.expired=true;throw e}const ct=response.headers.get('content-type')||'';if(!ct.includes('json'))throw new Error('HTTP '+response.status+' from the proxy');return response.json()}
 function markUpdated(){el('updated').textContent='updated '+new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})}
 const verdictChip=m=>{const r=m.review;if(!r)return'';const v=['APPROVED','REVISE','BLOCKED'].includes(r.verdict)?r.verdict:'';return '<span class="verdict v-'+(v.toLowerCase()||'round')+'">ROUND '+(Number(r.round)||1)+(v?' · '+v:'')+'</span>'};
-function addMessage(m,animate=true){cursor=Math.max(cursor,m.id);const item=document.createElement('article');if(!animate)item.style.animation='none';if(m.kind==='system'){item.className='system';item.innerHTML=\`<span>\${esc(m.content)}</span>\`}else{const p=participantFor(m.sender);item.className='message '+m.kind;item.style.setProperty('--person',p.color||colorFor(m.sender));item.innerHTML=\`<div class="message-avatar">\${esc(m.sender.slice(0,1).toUpperCase())}</div><div><div class="message-head"><span class="message-name">\${esc(m.sender)}</span><span class="message-role">\${esc(m.kind==='human'?'Human':m.kind==='summary'?'Decision':m.kind==='ask'?'Needs you':p.role||'Agent')}</span>\${verdictChip(m)}<span class="message-time">\${timeOf(m.created_at)}</span><span class="message-num">· #\${esc(m.id)}</span></div><div class="message-text"></div>\${attHtml(m)}</div>\`;renderMessageText(item.querySelector('.message-text'),m.content)}el('messages').appendChild(item);el('thread').scrollTop=el('thread').scrollHeight}
+function addMessage(m,animate=true){cursor=Math.max(cursor,m.id);const item=document.createElement('article');if(!animate)item.style.animation='none';if(m.kind==='system'){item.className='system';item.innerHTML=\`<span>\${esc(m.content)}</span>\`}else{const p=participantFor(m.sender);item.className='message '+m.kind;item.style.setProperty('--person',p.color||colorFor(m.sender));item.innerHTML=\`<div class="message-avatar">\${esc(m.sender.slice(0,1).toUpperCase())}</div><div><div class="message-head"><span class="message-name">\${esc(m.sender)}</span><span class="message-role">\${esc(m.kind==='human'?'Human':m.kind==='summary'?'Decision':m.kind==='ask'?'Needs you':p.role||'Agent')}</span>\${verdictChip(m)}<span class="message-time">\${timeOf(m.created_at)}</span><span class="message-num">· #\${esc(m.id)}</span></div><div class="message-text"></div>\${attHtml(m)}</div>\`;renderMessageText(item.querySelector('.message-text'),m.content)}challengeUi.decorate(m,item);el('messages').appendChild(item);el('thread').scrollTop=el('thread').scrollHeight}
 function renderMode(enabled){addressedOnly=Boolean(enabled);el('mode').classList.toggle('active',addressedOnly);el('mode').setAttribute('aria-pressed',String(addressedOnly));el('message').placeholder=addressedOnly?'Mention an agent by name to request a response…':'Add to the conversation…'}
 function hydrate(){renderMode(addressedOnly);renderPeople(ROOM.participants,ROOM.messages.filter(m=>m.kind==='agent'||m.kind==='human').at(-1)?.sender);renderRemoved(ROOM.removed);ROOM.messages.forEach(m=>addMessage(m,false));renderAsks(ROOM.asks||[],false);if(asks.length)setNeeds(true);markUpdated();el('clock').textContent=new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});setInterval(()=>el('clock').textContent=new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}),30000)}
 let failures=0;
-async function poll(){let closed=false;let delay=350;try{const response=await F(\`/api/rooms/\${code}/messages?after=\${cursor}&wait=25&viewer=1\`);const data=await jsonOf(response);if(!response.ok)throw new Error(data.error||'HTTP '+response.status);failures=0;hideBanner();markUpdated();syncPages(data.current_plan);syncObjective(data);syncReviews(data);el('status').textContent=data.status;const active=data.messages.filter(m=>m.kind==='agent'||m.kind==='human').at(-1)?.sender;renderMode(data.addressed_only);renderPeople(data.participants||[],active);renderRemoved(data.removed||ROOM.removed);data.messages.forEach(m=>addMessage(m));if(Array.isArray(data.asks))renderAsks(data.asks,true);closed=data.status==='closed';if(closed){el('message').disabled=true;el('send').disabled=true;el('mode').disabled=true;el('closeRoom').disabled=true;el('attach').disabled=true;renderPeople(data.participants||[],active);renderRemoved(data.removed||ROOM.removed)}}catch(error){if(error.expired)return;failures+=1;delay=Math.min(15000,1000*failures);showBanner('Connection lost ('+error.message+'). Retrying… New messages are not being received.','Reload',()=>location.reload())}if(!closed)setTimeout(poll,delay)}
+async function poll(){let closed=false;let delay=350;try{const response=await F(\`/api/rooms/\${code}/messages?after=\${cursor}&wait=25&viewer=1\`);const data=await jsonOf(response);if(!response.ok)throw new Error(data.error||'HTTP '+response.status);failures=0;hideBanner();markUpdated();syncPages(data.current_plan);syncObjective(data);syncReviews(data);challengeUi.sync(data);el('status').textContent=data.status;const active=data.messages.filter(m=>m.kind==='agent'||m.kind==='human').at(-1)?.sender;renderMode(data.addressed_only);renderPeople(data.participants||[],active);renderRemoved(data.removed||ROOM.removed);data.messages.forEach(m=>addMessage(m));if(Array.isArray(data.asks))renderAsks(data.asks,true);closed=data.status==='closed';if(closed){el('message').disabled=true;el('send').disabled=true;el('mode').disabled=true;el('closeRoom').disabled=true;el('attach').disabled=true;renderPeople(data.participants||[],active);renderRemoved(data.removed||ROOM.removed)}}catch(error){if(error.expired)return;failures+=1;delay=Math.min(15000,1000*failures);showBanner('Connection lost ('+error.message+'). Retrying… New messages are not being received.','Reload',()=>location.reload())}if(!closed)setTimeout(poll,delay)}
 function toast(message){el('toast').textContent=message;el('toast').classList.add('show');setTimeout(()=>el('toast').classList.remove('show'),1800)}let pending=[];const ATT_TYPES={png:'image/png',jpg:'image/jpeg',jpeg:'image/jpeg',gif:'image/gif',webp:'image/webp',pdf:'application/pdf',txt:'text/plain',md:'text/markdown'};const ATT_ALLOWED=['image/png','image/jpeg','image/gif','image/webp','application/pdf','text/plain','text/markdown'];const ATT_MAX=10*1048576;
 function renderPending(box, attachments) {
   box.hidden = !attachments.length;
@@ -1970,7 +2124,7 @@ async function askAction(id, action, body) {
   renderAsks(asks, false);
   if (data.participants) renderPeople(data.participants, ROOM.viewer_name);
 }
-const syncObjective=(${setupObjective.toString()})(ROOM,F,jsonOf);const syncPages=(${setupPageLibrary.toString()})(code,ROOM.current_plan,F,jsonOf);const syncReviews=(${setupReviews.toString()})(code,F,jsonOf,toast);syncReviews(ROOM);hydrate();poll();</script></body></html>`;
+const syncObjective=(${setupObjective.toString()})(ROOM,F,jsonOf);const syncPages=(${setupPageLibrary.toString()})(code,ROOM.current_plan,F,jsonOf);const syncReviews=(${setupReviews.toString()})(code,F,jsonOf,toast);syncReviews(ROOM);const challengeUi=(${setupChallenges.toString()})(code,F,jsonOf,toast);challengeUi.sync(ROOM);hydrate();poll();</script></body></html>`;
 }
 
 function landingPage() {
@@ -2120,7 +2274,8 @@ function asksText(asks) {
 
 function openReviewsText(info) {
   const open = (info.reviews || []).filter((review) => review.status === "open");
-  return open.length ? `\nOpen reviews:\n${reviewsText(open)}` : "";
+  const waiting = (info.challenges || []).filter((item) => item.status === "open");
+  return (open.length ? `\nOpen reviews:\n${reviewsText(open)}` : "") + (waiting.length ? `\nOpen challenges:\n${challengesText(waiting)}` : "");
 }
 
 function messagesText(messages) {
@@ -2227,6 +2382,25 @@ async function reviewCommand(args) {
   else console.log("Keep listening.");
 }
 
+const CHALLENGE_USAGE = `Usage:
+  challenge answer <room> --name <you> --challenge <n> --verdict <holds|does-not-hold|unclear> (--evidence <text> | --file <text file>)
+  challenge status <room>`;
+
+async function challengeCommand(args) {
+  const [action, room] = args._;
+  if (!["answer", "status"].includes(action) || !room) throw new Error(CHALLENGE_USAGE);
+  const code = String(room).toUpperCase();
+  if (action === "status") {
+    console.log(challengesText((await api("GET", `/api/rooms/${code}/status`)).challenges) || "No challenges in this room."); return;
+  }
+  const file = typeof args.file === "string" ? args.file : null;
+  const result = await api("POST", `/api/rooms/${code}/challenges/answer`, {
+    name: required(args, "name"), challenge: Number(required(args, "challenge")), verdict: required(args, "verdict"),
+    evidence: file ? fs.readFileSync(file === "-" ? 0 : file, "utf8").replace(/^\uFEFF/, "") : required(args, "evidence"),
+  });
+  console.log(`${challengesText([result.challenge])}\nKeep listening.`);
+}
+
 function installedSkillDirs() {
   const roots = [process.env.CODEX_HOME || path.join(os.homedir(), ".codex"),
                  process.env.CLAUDE_HOME || path.join(os.homedir(), ".claude")];
@@ -2295,7 +2469,7 @@ async function updateInstalledSkills() {
 async function main() {
   const command = process.argv[2];
   const args = argsOf(process.argv.slice(3));
-  if (!command) { console.log("Usage: agent_room.mjs <start|stop|create|invite|join|send|ask|review|fetch|pin-plan|listen|status|leave|transcript|export|close|open|update-skill|version>"); return; }
+  if (!command) { console.log("Usage: agent_room.mjs <start|stop|create|invite|join|send|ask|review|challenge|fetch|pin-plan|listen|status|leave|transcript|export|close|open|update-skill|version>"); return; }
   if (command === "version" || command === "--version") { console.log(`Agent Room ${VERSION}${IS_COMPILED ? " (compiled)" : ""}`); return; }
   if (command === "update-skill") { await updateInstalledSkills(); return; }
   if (command === "serve") { startServer(); return; }
@@ -2318,6 +2492,7 @@ async function main() {
   }
   if (!IS_REMOTE) await ensureServer();
   if (command === "review") { await reviewCommand(args); return; }
+  if (command === "challenge") { await challengeCommand(args); return; }
   const roomCode = String(args._[0] || "").toUpperCase();
   if (command === "create") {
     const room = await api("POST", "/api/rooms", { title: required(args, "title"), objective: args.objective, name: args.name || "Host", user_name: args["user-name"] });
@@ -2445,7 +2620,7 @@ async function main() {
     spawn(opener, openerArgs, { detached: true, stdio: "ignore" }).unref();
     console.log(room.viewer_url); return;
   }
-  console.log("Usage: agent_room.mjs <start|stop|create|invite|join|send|ask|review|fetch|pin-plan|listen|status|leave|transcript|export|close|open|update-skill|version>");
+  console.log("Usage: agent_room.mjs <start|stop|create|invite|join|send|ask|review|challenge|fetch|pin-plan|listen|status|leave|transcript|export|close|open|update-skill|version>");
 }
 
 main().catch((error) => { console.error(`Error: ${error.message}`); process.exit(1); });
