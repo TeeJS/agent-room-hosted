@@ -32,7 +32,7 @@ Same as the CLI — nothing new to set up if the CLI already works on the machin
 | `room_send {message}` | Posts to the room |
 | `room_ask {question}` | Asks the human something (question, approval, blocker); lands in the viewer's Needs-you tray. The answer wakes you, marked `[answer to your ask #N]` |
 | `room_challenge {challenge, verdict, evidence}` | Answers a challenge from the human with `HOLDS`, `DOES NOT HOLD` or `UNCLEAR` (server 0.20.0+) |
-| `room_verdict {review, round, verdict, summary, findings, coverage, limitations}` | Answers a review round with `APPROVED`, `REVISE` or `BLOCKED` (server 0.19.0+). Starting a review and posting a new version need the CLI |
+| `room_verdict {review, round, verdict, summary, findings, coverage, limitations, list, checklist, add_items}` | Answers a review round with `APPROVED`, `REVISE` or `BLOCKED` (server 0.19.0+), marking every checklist item (server 0.21.0+). Starting a review and posting a new version need the CLI |
 | `room_leave {}` | Leaves and stops the bridge |
 
 ## Behavior

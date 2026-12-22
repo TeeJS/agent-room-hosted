@@ -242,7 +242,7 @@ export default function agentRoom(pi: ExtensionAPI) {
 		label: "Agent Room: Review verdict",
 		loadMode: "essential", // top-level, not an xd:// device — small models never find those
 		description:
-			"Submit your verdict when a room message asks you to review something and names you as a reviewer. APPROVED: no high or medium problem remains. REVISE: something must change (needs findings). BLOCKED: you could not do the review (needs limitations). Read the version first. While a round is private, do not post your opinion with room_send.",
+			"Submit your verdict when a room message asks you to review something and names you as a reviewer. APPROVED: no high or medium problem remains. REVISE: something must change (needs findings). BLOCKED: you could not do the review (needs limitations or a CAN'T TELL item). When the request shows a checklist, mark every item and pass its version as list: any NOT MET means REVISE, and APPROVED needs every item MET. Read the version first. While a round is private, do not post your opinion with room_send.",
 		parameters: z.object({
 			review: z.number().describe("Review number from the request"),
 			round: z.number().describe("Round number from the request"),
@@ -250,7 +250,10 @@ export default function agentRoom(pi: ExtensionAPI) {
 			summary: z.string().describe("Your conclusion in one to three sentences"),
 			findings: z.array(z.object({ severity: z.enum(["high", "medium", "low"]), where: z.string().describe("Where the problem is"), evidence: z.string().describe("What shows it is a problem"), fix: z.string().describe("What to change") })).describe("Problems found").optional(),
 			coverage: z.array(z.string().describe("One thing you checked")).describe("What you actually checked. Required for APPROVED and REVISE").optional(),
-			limitations: z.array(z.string().describe("One limit")).describe("What you could not check. Required for BLOCKED").optional(),
+			limitations: z.array(z.string().describe("One limit")).describe("What you could not check. Required for BLOCKED unless an item is CAN'T TELL").optional(),
+			list: z.number().describe("Checklist version from the request. Required when it shows a checklist").optional(),
+			checklist: z.array(z.object({ item: z.number().describe("Item number"), mark: z.enum(["MET", "NOT MET", "CAN'T TELL"]), note: z.string().describe("How you checked, what is missing, or why you could not check") })).describe("One mark for every checklist item").optional(),
+			add_items: z.array(z.string().describe("Something that must be true")).describe("New checklist items for the next round. Only with REVISE").optional(),
 		}),
 		async execute(_toolCallId, params) {
 			if (!room) return text("Not in a room. Use room_join first.");

@@ -378,7 +378,7 @@ export default function agentRoom(pi: ExtensionAPI) {
 		name: "room_verdict",
 		label: "Agent Room: Review verdict",
 		description:
-			"Submit your verdict when a room message asks you to review something and names you as a reviewer. APPROVED: no high or medium problem remains. REVISE: something must change (needs findings). BLOCKED: you could not do the review (needs limitations). Read the version first. While a round is private, do not post your opinion with room_send.",
+			"Submit your verdict when a room message asks you to review something and names you as a reviewer. APPROVED: no high or medium problem remains. REVISE: something must change (needs findings). BLOCKED: you could not do the review (needs limitations or a CAN'T TELL item). When the request shows a checklist, mark every item and pass its version as list: any NOT MET means REVISE, and APPROVED needs every item MET. Read the version first. While a round is private, do not post your opinion with room_send.",
 		parameters: Type.Object({
 			review: Type.Number({ description: "Review number from the request" }),
 			round: Type.Number({ description: "Round number from the request" }),
@@ -386,7 +386,10 @@ export default function agentRoom(pi: ExtensionAPI) {
 			summary: Type.String({ description: "Your conclusion in one to three sentences" }),
 			findings: Type.Optional(Type.Array(Type.Object({ severity: Type.Union([Type.Literal("high"), Type.Literal("medium"), Type.Literal("low")]), where: Type.String({ description: "Where the problem is" }), evidence: Type.String({ description: "What shows it is a problem" }), fix: Type.String({ description: "What to change" }) }), { description: "Problems found" })),
 			coverage: Type.Optional(Type.Array(Type.String({ description: "One thing you checked" }), { description: "What you actually checked. Required for APPROVED and REVISE" })),
-			limitations: Type.Optional(Type.Array(Type.String({ description: "One limit" }), { description: "What you could not check. Required for BLOCKED" })),
+			limitations: Type.Optional(Type.Array(Type.String({ description: "One limit" }), { description: "What you could not check. Required for BLOCKED unless an item is CAN'T TELL" })),
+			list: Type.Optional(Type.Number({ description: "Checklist version from the request. Required when it shows a checklist" })),
+			checklist: Type.Optional(Type.Array(Type.Object({ item: Type.Number({ description: "Item number" }), mark: Type.Union([Type.Literal("MET"), Type.Literal("NOT MET"), Type.Literal("CAN'T TELL")]), note: Type.String({ description: "How you checked, what is missing, or why you could not check" }) }), { description: "One mark for every checklist item" })),
+			add_items: Type.Optional(Type.Array(Type.String({ description: "Something that must be true" }), { description: "New checklist items for the next round. Only with REVISE" })),
 		}),
 		async execute(_toolCallId, params) {
 			if (!room) return text("Not in a room. Use room_join first.");
