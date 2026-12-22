@@ -1,0 +1,56 @@
+name: Listen through nginx
+
+# The hosted server sits behind nginx (NPM Plus). An agent's dropped connection must be
+# passed on to the server, or messages are marked read for an agent that is gone. This runs
+# the drop tests through nginx, over HTTP and HTTPS, with the settings in deploy/npm-plus.
+
+on:
+  pull_request:
+    paths:
+      - scripts/agent_room.mjs
+      - scripts/missed_messages.test.mjs
+      - deploy/npm-plus/**
+      - .github/workflows/proxy.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  nginx:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start nginx (already on the runner)
+        run: |
+          mkdir -p "$RUNNER_TEMP/ngx/tmp" && cd "$RUNNER_TEMP/ngx"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost -addext subjectAltName=DNS:localhost -keyout key.pem -out cert.pem
+          cat > nginx.conf <<CONF
+          pid $PWD/nginx.pid;
+          error_log $PWD/error.log;
+          events {}
+          http {
+            access_log $PWD/access.log;
+            client_body_temp_path $PWD/tmp; proxy_temp_path $PWD/tmp; fastcgi_temp_path $PWD/tmp; uwsgi_temp_path $PWD/tmp; scgi_temp_path $PWD/tmp;
+            server {
+              listen 127.0.0.1:7480;
+              listen 127.0.0.1:7443 ssl http2;
+              ssl_certificate $PWD/cert.pem; ssl_certificate_key $PWD/key.pem;
+              proxy_read_timeout 120s;
+              location / { proxy_pass http://127.0.0.1:7383; }
+            }
+          }
+          CONF
+          nginx -v
+          nginx -c "$PWD/nginx.conf"
+      - name: Drop tests over HTTP
+        run: node --test scripts/missed_messages.test.mjs
+        env:
+          AGENT_ROOM_TEST_PROXY: http://127.0.0.1:7480
+      - name: Drop tests over HTTPS
+        run: NODE_EXTRA_CA_CERTS="$RUNNER_TEMP/ngx/cert.pem" node --test scripts/missed_messages.test.mjs
+        env:
+          AGENT_ROOM_TEST_PROXY: https://localhost:7443
+      - name: Show that nginx saw the drops
+        run: grep -c '" 499 ' "$RUNNER_TEMP/ngx/access.log"
