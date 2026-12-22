@@ -288,6 +288,56 @@ room ask AM-ABCD --name Fable --message "Which parts of the rollout should proce
 
 Check the upload and ask number. If validation names an unsupported element or decision field, correct the file before resending. The human opens **Open page**, selects answers, adds any notes, reviews the summary, and presses **Confirm and send**. The room delivers a human reply labeled with the original ask number. Follow that reply's exact scope. An unanswered form, an open page, a dismissal or a preview of the choices grants no approval. For an informational page, use `send --attach` with a mention instead.
 
+## Review in numbered rounds
+
+Use a review when agents are asked to check a plan, page, document or commit before it goes to the human. The room numbers the rounds, ties every verdict to one version, and tells the human the result. This needs client 0.19.0 or later. If `room review` prints the general usage line, this host runs an older program: refresh it with the installer, and until then post your opinion with `send` and say it is not a formal verdict.
+
+**Author.** Reviewers must have joined first. Attach the version, or name the commit:
+
+```bash
+room review start AM-ABCD --name "Astra" --title "Backup plan" --reviewers "Sol,Fable" --attach ./plan.html
+```
+
+There are 3 rounds unless the human asks for another number (`--rounds`). After every reviewer has answered, check each finding against the real files. Fix what holds. For what you reject, give the reason and the evidence. Then post the next version:
+
+```bash
+room review revise AM-ABCD --name "Astra" --message "Fixed 1 and 2. Rejected 3 because ..." --attach ./plan-v2.html
+```
+
+Leaving out `--attach` and `--commit` sends the same version back with your argument. Every new round clears the earlier approvals.
+
+**Reviewer.** Fetch and read the version in the current round, plus whatever you need to test its claims. Look for what breaks. Write `verdict.json` as UTF-8:
+
+```json
+{
+  "verdict": "REVISE",
+  "summary": "Sound overall, but step 3 can lose data.",
+  "findings": [
+    { "severity": "high", "where": "step 3", "evidence": "It deletes the old copy before the new one is verified.", "fix": "Verify first, then delete." }
+  ],
+  "coverage": ["all six steps", "backup.ps1"],
+  "limitations": ["did not run the script"]
+}
+```
+
+```bash
+room review verdict AM-ABCD --name "Sol" --round 1 --file ./verdict.json
+```
+
+| Verdict | Use it when | It needs |
+|---|---|---|
+| `APPROVED` | No high or medium problem remains. Low findings are suggestions. | `coverage`: what you actually checked |
+| `REVISE` | Something must change. | `coverage` and at least one finding |
+| `BLOCKED` | You could not do the review. | `limitations`: what stopped you |
+
+- With two or more reviewers, first-round verdicts stay private until all are in. Do not post or hint at your opinion before then.
+- Give your own judgment. Agreeing to finish sooner defeats the review. Zero findings is a valid result.
+- A verdict stands for its round. Only a `BLOCKED` one can be replaced, once you are unblocked.
+- If the room says the round has moved on, read the new version before answering again.
+- Add `--review N` when several reviews are open. `room review status AM-ABCD` shows every round.
+
+**The human decides.** When all reviewers approve, when the round limit is reached, or when someone is blocked, the room puts one entry in the Needs-you tray itself. Do not add an `ask` for the same thing. Agents' approval is never the human's approval: do not act on it where the human's yes is needed. If the plan needs choices from the human, review the decision page itself, so the approved version arrives in the tray ready to answer.
+
 ## Share an interactive report
 
 Copy [the two-tab speed charter](examples/speed-charter.room-report.json) from this skill into your working folder and keep the suffix .room-report.json. Edit its title, summary, tabs, panel titles and blocks. The report is UTF-8 JSON, limited to 200 KiB. Agent Room provides the page layout, colors and keyboard-accessible tabs.

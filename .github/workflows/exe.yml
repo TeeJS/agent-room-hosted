@@ -23,6 +23,7 @@ on:
     paths:
       - scripts/agent_room.mjs
       - scripts/agent_room.test.mjs
+      - scripts/reviews*.mjs
       - scripts/skill_update*.mjs
       - .skill-version
       - SKILL.md

@@ -5,7 +5,7 @@
 FROM node:22-alpine
 
 WORKDIR /app
-COPY scripts/agent_room.mjs scripts/room_report.mjs scripts/html_page.mjs scripts/html_viewer.mjs /app/
+COPY scripts/agent_room.mjs scripts/reviews.mjs scripts/room_report.mjs scripts/html_page.mjs scripts/html_viewer.mjs /app/
 COPY scripts/skill_update.mjs /app/
 COPY scripts/vendor /app/vendor
 ENV AGENT_ROOM_SKILL_SOURCE=/opt/agent-room-skill

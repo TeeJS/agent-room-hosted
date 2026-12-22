@@ -8,6 +8,7 @@ import path from "node:path";
 import process from "node:process";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { createReviews, publicReviews, reviewsText, ReviewError } from "./reviews.mjs";
 
 const PORT = Number(process.env.AGENT_ROOM_PORT || 7331);
 const stripTrailingSlash = (value) => value.replace(/\/+$/, "");
@@ -85,7 +86,7 @@ const SCRIPT_PATH = fileURLToPath(import.meta.url);
 // script lives in a virtual filesystem ("/$bunfs/..." or "B:\~BUN\...") and process.execPath
 // is the executable itself, so a re-launch passes just the subcommand, never a script path.
 const IS_COMPILED = /(^|[\\/])(\$bunfs|~BUN)([\\/]|$)/.test(SCRIPT_PATH);
-const VERSION = "0.18.2";
+const VERSION = "0.19.0";
 const MIN_SKILL_CLIENT = "0.15.0";
 const SKILL_SOURCE = process.env.AGENT_ROOM_SKILL_SOURCE || path.resolve(path.dirname(SCRIPT_PATH), "..");
 let publishedManifest;
@@ -445,9 +446,46 @@ function resolveAttachments(room, refs, messageId) {
 
 const attachmentRefText = (attachment) => `[${isImageType(attachment.content_type) ? "img" : "doc"}: ${attachment.filename} ${formatBytes(attachment.size)} #${attachment.id}]`;
 
+// ---- Reviews (numbered rounds, structured verdicts) --------------------------------
+// The rules live in reviews.mjs. room.reviews holds verdicts that are still private, so
+// it must never leave the server as is: always send publicReviews(room).
+const reviews = createReviews({
+  addMessage, addAsk, now, attach: resolveAttachments,
+  human(room) {
+    const name = String(room.viewer_name || "User").trim().slice(0, 80) || "User";
+    if (!room.participants.some((person) => sameName(person.name, name))) {
+      room.participants.push({ name, role: "human", joined_at: now(), color: nextParticipantColor(room) });
+      addMessage(room, "Room", `${name} joined the meeting.`, "system");
+    }
+    return name;
+  },
+});
+
+// Run one review action under the write lock. A ReviewError saves nothing.
+async function changeReview(code, successStatus, action) {
+  const outcome = await withLock(() => {
+    const freshState = loadState();
+    const freshRoom = freshState.rooms[code];
+    if (!freshRoom) return { status: 404, body: { error: `Room ${code} not found` } };
+    if (freshRoom.status !== "open") return { status: 409, body: { error: `Room ${code} is closed` } };
+    try {
+      const review = action(freshRoom);
+      saveState(freshState);
+      const all = publicReviews(freshRoom);
+      return { status: successStatus, changed: true, body: { review: all.find((item) => item.id === review.id), reviews: all, status: freshRoom.status, participants: freshRoom.participants, ...viewerPresence(freshRoom) } };
+    } catch (error) {
+      if (error instanceof ReviewError) return { status: error.status, body: { error: error.message } };
+      throw error;
+    }
+  });
+  if (outcome.changed) notify(code);
+  return outcome;
+}
+
 function publicRoom(room) {
   const { next_message_id, ...visible } = room;
   visible.participants = room.participants.map(({ last_read_id, ...participant }) => participant);
+  visible.reviews = publicReviews(room);
   visible.asks = openAsks(room); // the tray only ever needs open items; history stays in the transcript
   return { ...visible, ...skillVersions(), ...viewerPresence(room), invitation: invitation(room) };
 }
@@ -628,6 +666,9 @@ async function route(request, response) {
   if (request.method === "GET" && parts[3] === "pages" && parts.length === 4) {
     json(response, 200, sharedPages(room)); return;
   }
+  if (request.method === "GET" && parts[3] === "reviews" && parts.length === 4) {
+    json(response, 200, { room: code, status: room.status, reviews: publicReviews(room, { detail: true }) }); return;
+  }
   if (request.method === "GET" && parts[3] === "status") {
     json(response, 200, {
       room: code,
@@ -638,6 +679,7 @@ async function route(request, response) {
       participants: room.participants.map(({ last_read_id, ...person }) => person),
       ...viewerPresence(room),
       asks: openAsks(room),
+      reviews: publicReviews(room),
       latest_message_id: room.next_message_id - 1,
     }); return;
   }
@@ -711,6 +753,7 @@ async function route(request, response) {
       participants: room.participants,
       removed: room.removed || [],
       asks: openAsks(room),
+      reviews: publicReviews(room),
       ...viewerPresence(room),
       objective: room.objective,
       objective_revision: room.objective_revision || 0,
@@ -880,6 +923,23 @@ async function route(request, response) {
       return {status:200, body:{current_plan:fresh.current_plan}};
     });
     if (outcome.status === 200) notify(code);
+    json(response, outcome.status, outcome.body); return;
+  }
+  // POST reviews | reviews/verdict | reviews/revise | reviews/stop : agents
+  // POST viewer/reviews/ID/drop|extend|stop                        : the human (gated above)
+  if (parts[3] === "reviews" && parts.length <= 5) {
+    const action = parts.length === 4 ? "start" : parts[4];
+    if (!["start", "verdict", "revise", "stop"].includes(action)) { json(response, 404, { error: "Not found" }); return; }
+    const name = String(body.name || "").trim();
+    if (usesViewerName(request, room, name)) { json(response, 403, { error: viewerNameError(room, name) }); return; }
+    const outcome = await changeReview(code, 201, (freshRoom) => {
+      if (removedEntry(freshRoom, name)) throw new ReviewError(403, removedError(freshRoom, code, name));
+      return reviews[action](freshRoom, { ...body, name });
+    });
+    json(response, outcome.status, outcome.body); return;
+  }
+  if (parts[3] === "viewer" && parts[4] === "reviews" && parts.length === 7) {
+    const outcome = await changeReview(code, 200, (freshRoom) => reviews.viewerAction(freshRoom, parts[5], parts[6], body));
     json(response, outcome.status, outcome.body); return;
   }
   if (parts[3] === "join") {
@@ -1218,6 +1278,7 @@ async function route(request, response) {
       }
       let changed = false;
       if (freshRoom.status !== "closed") {
+        reviews.roomClosing(freshRoom);
         freshRoom.status = "closed"; freshRoom.summary = summary;
         addMessage(freshRoom, name, `Meeting closed. ${summary}`, "summary");
         changed = true;
@@ -1431,20 +1492,134 @@ function setupPageLibrary(code, initialPlan, request, parseResponse) {
   };
 }
 
+function setupReviews(code, request, parseResponse, notifyUser) {
+  const bar = document.getElementById("reviews");
+  const opened = new Set();
+  let shown = "";
+  const node = (tag, className, text) => {
+    const item = document.createElement(tag);
+    if (className) item.className = className;
+    if (text !== undefined) item.textContent = text;
+    return item;
+  };
+  const chip = (entry) => {
+    const name = entry.held ? "PRIVATE" : entry.verdict || "WAITING";
+    return node("span", "verdict v-" + name.toLowerCase(), name + (entry.problems ? " · " + entry.problems : ""));
+  };
+  const states = {
+    reviewing: r => r.waiting.length === r.reviewers.length ? "Waiting for verdicts" : (r.reviewers.length - r.waiting.length) + " of " + r.reviewers.length + " in",
+    revising: r => "Waiting for " + r.author + "'s next version",
+    blocked: () => "A reviewer is blocked",
+    approved: r => r.needs_human ? "Agents approve. Your turn." : "Agents approved",
+    unresolved: r => r.needs_human ? "No agreement. Your turn." : "Ended without agreement",
+    stopped: () => "Stopped",
+  };
+  async function act(button, id, action, body, question) {
+    if (question && !confirm(question)) return;
+    button.disabled = true;
+    try {
+      const response = await request("/api/rooms/" + encodeURIComponent(code) + "/viewer/reviews/" + id + "/" + action, {
+        method: "POST", headers: {"content-type": "application/json"}, body: JSON.stringify(body || {})
+      });
+      const data = await parseResponse(response);
+      if (!response.ok) throw new Error(data.error || "Could not update the review");
+      sync(data);
+    } catch (error) { notifyUser(error.message); button.disabled = false; }
+  }
+  function card(review, roomOpen, present) {
+    const box = node("details", "review");
+    box.open = opened.has(review.id);
+    box.ontoggle = () => { if (box.open) opened.add(review.id); else opened.delete(review.id); };
+    const head = node("summary");
+    head.append(node("strong", "", review.title), node("span", "review-round", "Round " + review.round + " of " + review.limit),
+      node("span", "review-state s-" + review.phase, states[review.phase](review)));
+    box.append(head);
+    const rounds = node("div", "review-rounds");
+    for (const round of review.rounds) {
+      const column = node("section");
+      const title = node("h3", "", "Round " + round.number);
+      title.append(node("small", "", "version " + round.version));
+      column.append(title);
+      const live = round.number === review.round && review.status === "open";
+      const names = round.verdicts.map(entry => entry.reviewer).concat(live ? review.waiting : []);
+      for (const name of names) {
+        const entry = round.verdicts.find(item => item.reviewer === name) || {};
+        const row = node("div", "review-row");
+        const who = node("span", "", name);
+        if (live && !entry.reviewer && !present.includes(name)) who.append(node("small", "", " left the room"));
+        const right = node("span", "review-right");
+        right.append(chip(entry));
+        const stuck = live && (!entry.reviewer || entry.verdict === "BLOCKED");
+        if (roomOpen && stuck && review.reviewers.length > 1) {
+          const drop = node("button", "", "Drop");
+          drop.type = "button";
+          drop.setAttribute("aria-label", "Drop " + name + " from this review");
+          drop.onclick = () => act(drop, review.id, "drop", {name}, "Drop " + name + " from this review? The other reviewers' verdicts will decide it.");
+          right.append(drop);
+        }
+        row.append(who, right);
+        column.append(row);
+      }
+      rounds.append(column);
+    }
+    box.append(rounds);
+    if (roomOpen) {
+      const actions = node("div", "review-actions");
+      const canExtend = review.round >= review.limit && ["unresolved", "blocked", "revising"].includes(review.phase);
+      if (canExtend) {
+        const more = node("button", "", "Allow one more round");
+        more.type = "button";
+        more.onclick = () => act(more, review.id, "extend");
+        actions.append(more);
+      }
+      if (review.status === "open") {
+        const stop = node("button", "", "Stop review");
+        stop.type = "button";
+        stop.onclick = () => act(stop, review.id, "stop", {}, "Stop this review? Verdicts already given stay in the transcript.");
+        actions.append(stop);
+      }
+      if (actions.children.length) box.append(actions);
+    }
+    return box;
+  }
+  function sync(data) {
+    if (!Array.isArray(data.reviews)) return;
+    const present = (data.participants || []).map(person => person.name);
+    const roomOpen = data.status !== "closed";
+    const key = JSON.stringify([data.reviews, present, roomOpen]);
+    if (key === shown) return;
+    shown = key;
+    const latest = data.reviews.at(-1);
+    const active = data.reviews.filter(review => review.status === "open" || (review.status === "unresolved" && review.needs_human) || review === latest);
+    const earlier = data.reviews.filter(review => !active.includes(review));
+    bar.replaceChildren(...active.map(review => card(review, roomOpen, present)));
+    if (earlier.length) {
+      const past = node("details", "review review-past");
+      past.open = opened.has("past");
+      past.ontoggle = event => { if (event.target !== past) return; if (past.open) opened.add("past"); else opened.delete("past"); };
+      past.append(node("summary", "", "Earlier reviews (" + earlier.length + ")"), ...earlier.map(review => card(review, roomOpen, present)));
+      bar.append(past);
+    }
+    bar.hidden = !data.reviews.length;
+  }
+  return sync;
+}
+
 function meetingPage(room) {
   const code = JSON.stringify(room.code);
   const initial = JSON.stringify(publicRoom(room)).replace(/</g, "\\u003c");
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(room.title)} · Agent Room</title>
 <style>
-:root{--bg:#0e1014;--rail:#15181e;--surface:#1b1f26;--surface2:#222730;--line:#2c323c;--text:#f4f6f8;--muted:#929aa6;--green:#34C77B;--blue:#5B8CFF;--red:#ff665d}*{box-sizing:border-box}html,body{height:100%;margin:0}body{overflow:hidden;background:var(--bg);color:var(--text);font-family:"Avenir Next","Segoe UI",sans-serif}.app{height:100%;display:grid;grid-template-rows:70px minmax(0,1fr)}.top{display:flex;align-items:center;justify-content:space-between;padding:0 22px;border-bottom:1px solid var(--line);background:rgba(14,16,20,.96)}.title{min-width:0}.title h1{font-size:17px;line-height:1.2;margin:0;font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.meta{display:flex;align-items:center;gap:8px;color:var(--muted);font-size:12px;margin-top:5px}.status-dot{width:7px;height:7px;border-radius:50%;background:var(--green);box-shadow:0 0 0 3px rgba(52,199,123,.14)}.actions{display:flex;align-items:center;gap:8px}.button{height:40px;border:1px solid var(--line);border-radius:10px;background:var(--surface);color:var(--text);padding:0 13px;display:flex;align-items:center;gap:8px;font:600 12px inherit;cursor:pointer;transition:.15s}.button:hover{background:var(--surface2);border-color:#3c4450}.button svg{width:17px;height:17px;fill:currentColor}.button.mode.active{background:#213c30;border-color:#31835b;color:#84e6ae}.mode-light{width:8px;height:8px;border-radius:50%;background:#68717d}.button.mode.active .mode-light{background:var(--green);box-shadow:0 0 0 3px rgba(52,199,123,.16)}.button.leave{width:42px;padding:0;justify-content:center;background:#3b2022;border-color:#5a292d;color:#ff8e87}.button.close-room{background:#3b2022;border-color:#5a292d;color:#ff8e87}.button.close-room:hover{background:#4a2629;border-color:#7a3a40}.button.close-room:disabled{opacity:.45;cursor:not-allowed}.workspace{display:grid;grid-template-columns:240px minmax(0,1fr);min-height:0}.rail{min-height:0;border-right:1px solid var(--line);background:var(--rail);padding:20px 14px;overflow:auto}.rail-label{font-size:10px;font-weight:800;letter-spacing:.13em;text-transform:uppercase;color:#6f7782;margin:0 8px 10px}.objective{padding:13px 14px;background:var(--surface);border:1px solid var(--line);border-radius:12px;font-size:12px;line-height:1.48;color:#b2b9c3;margin-bottom:22px}.people{display:flex;flex-direction:column;gap:5px}.person{--person:#5B8CFF;display:flex;align-items:center;gap:10px;padding:8px;border-radius:10px}.person.active{background:var(--surface)}.person-avatar,.message-avatar{flex:0 0 auto;display:grid;place-items:center;border-radius:9px;background:color-mix(in srgb,var(--person) 28%,var(--surface2));color:var(--person);font-weight:800;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--person) 55%,transparent)}.person-avatar{width:32px;height:32px;font-size:12px}.person-copy{min-width:0}.person-name{font-size:13px;font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.person-role{font-size:10px;color:var(--muted);margin-top:2px;text-transform:capitalize}.presence{width:7px;height:7px;border-radius:50%;background:var(--green);margin-left:auto}.conversation{min-width:0;min-height:0;display:grid;grid-template-rows:minmax(0,1fr) auto;background:radial-gradient(circle at 50% -20%,#1b2029 0,transparent 42%),var(--bg)}.thread{overflow:auto;padding:28px clamp(18px,5vw,72px) 24px;scroll-behavior:smooth}.thread-inner{width:100%;margin:0 auto}.dayline{display:flex;align-items:center;gap:14px;color:#68717d;font-size:10px;text-transform:uppercase;letter-spacing:.12em;margin:0 0 22px}.dayline:before,.dayline:after{content:"";height:1px;background:var(--line);flex:1}.message{--person:#5B8CFF;display:grid;grid-template-columns:38px minmax(0,1fr);gap:12px;margin:0 0 20px;animation:arrive .22s ease both}.message-avatar{width:38px;height:38px;font-size:14px}.message-head{display:flex;align-items:baseline;gap:8px;margin:1px 0 4px}.message-name{font-size:13px;font-weight:750;color:var(--person)}.message-role{font-size:9px;line-height:1;padding:4px 6px;border:1px solid color-mix(in srgb,var(--person) 48%,var(--line));border-radius:999px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em}.message-time{font-size:10px;color:#69717d}.message-num{font-size:10px;color:var(--muted);white-space:nowrap}.message-text{font-size:15px;line-height:1.55;color:#dce1e7;white-space:pre-wrap;overflow-wrap:anywhere}.message.human .message-text{background:color-mix(in srgb,var(--person) 12%,var(--surface));border:1px solid color-mix(in srgb,var(--person) 34%,var(--line));border-radius:4px 13px 13px 13px;padding:11px 13px}.system{display:flex;justify-content:center;margin:10px 0 18px}.system span{font-size:11px;color:#7e8793;background:var(--surface);border:1px solid var(--line);border-radius:999px;padding:6px 11px}.summary{--person:#34C77B;background:rgba(52,199,123,.09);border:1px solid rgba(52,199,123,.3);border-radius:14px;padding:14px;margin-bottom:20px}.summary .message-text{color:#dff7e7}.composer{border-top:1px solid var(--line);padding:14px clamp(18px,5vw,72px) 18px;background:rgba(14,16,20,.95);backdrop-filter:blur(12px)}.composer-inner{width:100%;margin:0 auto}.composer-label{display:block;color:#747d88;font-size:10px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;margin:0 0 7px 3px}.composer-row{display:flex;align-items:flex-end;gap:9px}.composer textarea{flex:1;min-height:46px;max-height:50vh;resize:vertical;border:1px solid var(--line);border-radius:13px;padding:12px 14px;background:var(--surface);color:var(--text);font:14px/1.4 inherit;outline:none}.composer textarea:focus{border-color:#5B8CFF;box-shadow:0 0 0 3px rgba(91,140,255,.12)}.send{width:46px;height:46px;border:0;border-radius:13px;background:var(--blue);color:#0b0f16;font-size:20px;font-weight:800;cursor:pointer}.send:disabled,.composer textarea:disabled{opacity:.45;cursor:not-allowed}.person-remove,.person-readmit{margin-left:auto;flex:0 0 auto;border:1px solid var(--line);background:transparent;color:var(--muted);border-radius:7px;cursor:pointer;font:inherit}.person-remove{width:24px;height:24px;font-size:15px;line-height:1;padding:0}.person-remove:hover{background:#3b2022;border-color:#5a292d;color:#ff8e87}.person-remove:disabled,.person-readmit:disabled{opacity:.45;cursor:not-allowed}.person-readmit{font-size:10px;font-weight:700;padding:4px 7px}.person-readmit:hover{background:var(--surface2);color:var(--text)}.person.removed{opacity:.6;--person:#68717d}.rail-label.removed-label{margin-top:22px}.banner{position:fixed;top:0;left:0;right:0;z-index:60;display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:14px;padding:10px 16px;background:#5a2a10;color:#ffd9b8;border-bottom:1px solid #8a4a1e;font-size:13px;font-weight:600;box-shadow:0 8px 30px rgba(0,0,0,.4)}.banner button{border:1px solid #ffb877;background:#ffb877;color:#2a1608;border-radius:8px;padding:6px 12px;font:700 12px inherit;cursor:pointer}.banner[hidden]{display:none}.toast{position:fixed;left:50%;bottom:90px;transform:translate(-50%,8px);padding:10px 14px;border-radius:9px;background:#f2f4f7;color:#171a1f;font-size:12px;opacity:0;pointer-events:none;transition:.18s;box-shadow:0 12px 40px rgba(0,0,0,.35)}.toast.show{opacity:1;transform:translate(-50%,0)}@keyframes arrive{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:none}}@media(max-width:720px){.workspace{grid-template-columns:1fr}.rail{display:none}.top{padding:0 12px}.button span{display:none}.button{width:40px;padding:0;justify-content:center}.thread{padding:20px 14px}.composer{padding:12px 14px 14px}.title h1{font-size:15px}}
+:root{--bg:#0e1014;--rail:#15181e;--surface:#1b1f26;--surface2:#222730;--line:#2c323c;--text:#f4f6f8;--muted:#929aa6;--green:#34C77B;--blue:#5B8CFF;--red:#ff665d}*{box-sizing:border-box}html,body{height:100%;margin:0}body{overflow:hidden;background:var(--bg);color:var(--text);font-family:"Avenir Next","Segoe UI",sans-serif}.app{height:100%;display:grid;grid-template-rows:70px minmax(0,1fr)}.top{display:flex;align-items:center;justify-content:space-between;padding:0 22px;border-bottom:1px solid var(--line);background:rgba(14,16,20,.96)}.title{min-width:0}.title h1{font-size:17px;line-height:1.2;margin:0;font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.meta{display:flex;align-items:center;gap:8px;color:var(--muted);font-size:12px;margin-top:5px}.status-dot{width:7px;height:7px;border-radius:50%;background:var(--green);box-shadow:0 0 0 3px rgba(52,199,123,.14)}.actions{display:flex;align-items:center;gap:8px}.button{height:40px;border:1px solid var(--line);border-radius:10px;background:var(--surface);color:var(--text);padding:0 13px;display:flex;align-items:center;gap:8px;font:600 12px inherit;cursor:pointer;transition:.15s}.button:hover{background:var(--surface2);border-color:#3c4450}.button svg{width:17px;height:17px;fill:currentColor}.button.mode.active{background:#213c30;border-color:#31835b;color:#84e6ae}.mode-light{width:8px;height:8px;border-radius:50%;background:#68717d}.button.mode.active .mode-light{background:var(--green);box-shadow:0 0 0 3px rgba(52,199,123,.16)}.button.leave{width:42px;padding:0;justify-content:center;background:#3b2022;border-color:#5a292d;color:#ff8e87}.button.close-room{background:#3b2022;border-color:#5a292d;color:#ff8e87}.button.close-room:hover{background:#4a2629;border-color:#7a3a40}.button.close-room:disabled{opacity:.45;cursor:not-allowed}.workspace{display:grid;grid-template-columns:240px minmax(0,1fr);min-height:0}.rail{min-height:0;border-right:1px solid var(--line);background:var(--rail);padding:20px 14px;overflow:auto}.rail-label{font-size:10px;font-weight:800;letter-spacing:.13em;text-transform:uppercase;color:#6f7782;margin:0 8px 10px}.objective{padding:13px 14px;background:var(--surface);border:1px solid var(--line);border-radius:12px;font-size:12px;line-height:1.48;color:#b2b9c3;margin-bottom:22px}.people{display:flex;flex-direction:column;gap:5px}.person{--person:#5B8CFF;display:flex;align-items:center;gap:10px;padding:8px;border-radius:10px}.person.active{background:var(--surface)}.person-avatar,.message-avatar{flex:0 0 auto;display:grid;place-items:center;border-radius:9px;background:color-mix(in srgb,var(--person) 28%,var(--surface2));color:var(--person);font-weight:800;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--person) 55%,transparent)}.person-avatar{width:32px;height:32px;font-size:12px}.person-copy{min-width:0}.person-name{font-size:13px;font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.person-role{font-size:10px;color:var(--muted);margin-top:2px;text-transform:capitalize}.presence{width:7px;height:7px;border-radius:50%;background:var(--green);margin-left:auto}.conversation{min-width:0;min-height:0;display:grid;grid-template-rows:auto minmax(0,1fr) auto;background:radial-gradient(circle at 50% -20%,#1b2029 0,transparent 42%),var(--bg)}.thread{overflow:auto;padding:28px clamp(18px,5vw,72px) 24px;scroll-behavior:smooth}.thread-inner{width:100%;margin:0 auto}.dayline{display:flex;align-items:center;gap:14px;color:#68717d;font-size:10px;text-transform:uppercase;letter-spacing:.12em;margin:0 0 22px}.dayline:before,.dayline:after{content:"";height:1px;background:var(--line);flex:1}.message{--person:#5B8CFF;display:grid;grid-template-columns:38px minmax(0,1fr);gap:12px;margin:0 0 20px;animation:arrive .22s ease both}.message-avatar{width:38px;height:38px;font-size:14px}.message-head{display:flex;align-items:baseline;gap:8px;margin:1px 0 4px}.message-name{font-size:13px;font-weight:750;color:var(--person)}.message-role{font-size:9px;line-height:1;padding:4px 6px;border:1px solid color-mix(in srgb,var(--person) 48%,var(--line));border-radius:999px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em}.message-time{font-size:10px;color:#69717d}.message-num{font-size:10px;color:var(--muted);white-space:nowrap}.message-text{font-size:15px;line-height:1.55;color:#dce1e7;white-space:pre-wrap;overflow-wrap:anywhere}.message.human .message-text{background:color-mix(in srgb,var(--person) 12%,var(--surface));border:1px solid color-mix(in srgb,var(--person) 34%,var(--line));border-radius:4px 13px 13px 13px;padding:11px 13px}.system{display:flex;justify-content:center;margin:10px 0 18px}.system span{font-size:11px;color:#7e8793;background:var(--surface);border:1px solid var(--line);border-radius:999px;padding:6px 11px}.summary{--person:#34C77B;background:rgba(52,199,123,.09);border:1px solid rgba(52,199,123,.3);border-radius:14px;padding:14px;margin-bottom:20px}.summary .message-text{color:#dff7e7}.composer{border-top:1px solid var(--line);padding:14px clamp(18px,5vw,72px) 18px;background:rgba(14,16,20,.95);backdrop-filter:blur(12px)}.composer-inner{width:100%;margin:0 auto}.composer-label{display:block;color:#747d88;font-size:10px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;margin:0 0 7px 3px}.composer-row{display:flex;align-items:flex-end;gap:9px}.composer textarea{flex:1;min-height:46px;max-height:50vh;resize:vertical;border:1px solid var(--line);border-radius:13px;padding:12px 14px;background:var(--surface);color:var(--text);font:14px/1.4 inherit;outline:none}.composer textarea:focus{border-color:#5B8CFF;box-shadow:0 0 0 3px rgba(91,140,255,.12)}.send{width:46px;height:46px;border:0;border-radius:13px;background:var(--blue);color:#0b0f16;font-size:20px;font-weight:800;cursor:pointer}.send:disabled,.composer textarea:disabled{opacity:.45;cursor:not-allowed}.person-remove,.person-readmit{margin-left:auto;flex:0 0 auto;border:1px solid var(--line);background:transparent;color:var(--muted);border-radius:7px;cursor:pointer;font:inherit}.person-remove{width:24px;height:24px;font-size:15px;line-height:1;padding:0}.person-remove:hover{background:#3b2022;border-color:#5a292d;color:#ff8e87}.person-remove:disabled,.person-readmit:disabled{opacity:.45;cursor:not-allowed}.person-readmit{font-size:10px;font-weight:700;padding:4px 7px}.person-readmit:hover{background:var(--surface2);color:var(--text)}.person.removed{opacity:.6;--person:#68717d}.rail-label.removed-label{margin-top:22px}.banner{position:fixed;top:0;left:0;right:0;z-index:60;display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:14px;padding:10px 16px;background:#5a2a10;color:#ffd9b8;border-bottom:1px solid #8a4a1e;font-size:13px;font-weight:600;box-shadow:0 8px 30px rgba(0,0,0,.4)}.banner button{border:1px solid #ffb877;background:#ffb877;color:#2a1608;border-radius:8px;padding:6px 12px;font:700 12px inherit;cursor:pointer}.banner[hidden]{display:none}.toast{position:fixed;left:50%;bottom:90px;transform:translate(-50%,8px);padding:10px 14px;border-radius:9px;background:#f2f4f7;color:#171a1f;font-size:12px;opacity:0;pointer-events:none;transition:.18s;box-shadow:0 12px 40px rgba(0,0,0,.35)}.toast.show{opacity:1;transform:translate(-50%,0)}@keyframes arrive{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:none}}@media(max-width:720px){.workspace{grid-template-columns:1fr}.rail{display:none}.top{padding:0 12px}.button span{display:none}.button{width:40px;padding:0;justify-content:center}.thread{padding:20px 14px}.composer{padding:12px 14px 14px}.title h1{font-size:15px}}
 .atts{display:flex;flex-wrap:wrap;gap:10px;margin-top:9px}.att-img{display:block;max-width:320px;line-height:0}.att-img img{max-width:320px;max-height:280px;border-radius:10px;border:1px solid var(--line);display:block}.att-doc{display:inline-flex;align-items:center;gap:8px;background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:8px 11px;color:var(--text);text-decoration:none;font-size:13px;max-width:100%}.att-doc:hover{border-color:#3c4450;background:var(--surface2)}.att-doc svg{width:18px;height:18px;fill:var(--muted);flex:0 0 auto}.att-doc span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.att-doc em{color:var(--muted);font-style:normal;font-size:11px;flex:0 0 auto}
 .pending{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 9px 3px}.chip{display:inline-flex;align-items:center;gap:6px;background:var(--surface2);border:1px solid var(--line);border-radius:8px;padding:5px 9px;font-size:12px;color:var(--text);max-width:240px}.chip span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.chip em{color:var(--muted);font-style:normal;flex:0 0 auto}.chip button{border:0;background:none;color:var(--muted);cursor:pointer;font-size:15px;line-height:1;padding:0;flex:0 0 auto}.chip button:hover{color:#ff8e87}.attach-btn{width:46px;height:46px;flex:0 0 auto;border:1px solid var(--line);border-radius:13px;background:var(--surface);color:var(--muted);cursor:pointer;display:grid;place-items:center;transition:.15s}.attach-btn:hover{background:var(--surface2);color:var(--text)}.attach-btn svg{width:20px;height:20px;fill:currentColor}.attach-btn:disabled{opacity:.45;cursor:not-allowed}body.dragging .composer{outline:2px dashed var(--blue);outline-offset:-6px;border-radius:10px}
 .button.needs .badge{min-width:18px;height:18px;padding:0 5px;border-radius:999px;background:#68717d;color:#0b0f16;font-size:11px;font-weight:800;display:grid;place-items:center}.button.needs.hot{background:#3a2d12;border-color:#8a6a1e;color:#ffd27a}.button.needs.hot .badge{background:#F2B134;color:#1a1200}.needs-panel{position:fixed;top:70px;right:0;bottom:0;width:min(440px,100vw);background:var(--rail);border-left:1px solid var(--line);display:grid;grid-template-rows:auto auto minmax(0,1fr);z-index:40;box-shadow:-12px 0 40px rgba(0,0,0,.35)}.needs-panel[hidden]{display:none}@media(min-width:1140px){body.needs-docked .needs-panel{width:400px;box-shadow:none;z-index:5}body.needs-docked .conversation{margin-right:400px}}body.needs-max .needs-panel{left:0;right:0;width:auto;border-left:0}body.needs-max .needs-list{align-items:center}body.needs-max .needs-list .ask,body.needs-max .needs-list .needs-empty{width:min(100%,900px)}.needs-head-actions{display:flex;gap:8px}.needs-dock{height:32px;border:1px solid var(--line);border-radius:8px;background:var(--surface);color:var(--text);cursor:pointer;font:600 12px inherit;padding:0 10px}@media(max-width:1139px){.needs-dock:not(.needs-maxbtn){display:none}}.needs-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:14px 16px;border-bottom:1px solid var(--line)}.needs-head h2{margin:0;font-size:12px;font-weight:800;letter-spacing:.12em;text-transform:uppercase;color:#ffd27a}.needs-close{width:32px;height:32px;border:1px solid var(--line);border-radius:8px;background:var(--surface);color:var(--text);cursor:pointer;font-size:16px}.needs-tools{display:flex;align-items:center;gap:8px;padding:10px 16px;border-bottom:1px solid var(--line);font-size:12px;color:var(--muted)}.needs-tools label{display:inline-flex;align-items:center;gap:6px;cursor:pointer;color:var(--text)}.needs-tools select{height:30px;border:1px solid var(--line);border-radius:8px;background:var(--surface);color:var(--text);font:12px inherit;padding:0 8px}.needs-tools .chime-test{height:30px;border:1px solid var(--line);border-radius:8px;background:var(--surface);color:var(--text);padding:0 10px;cursor:pointer;font:12px inherit}.needs-list{overflow:auto;padding:14px 16px;display:flex;flex-direction:column;gap:12px}.ask{--person:#F2B134;background:var(--surface);border:1px solid color-mix(in srgb,var(--person) 40%,var(--line));border-left:3px solid var(--person);border-radius:12px;padding:12px 13px;display:grid;gap:8px}.ask-head{display:flex;align-items:baseline;gap:8px;font-size:12px}.ask-name{font-weight:750;color:var(--person)}.ask-tag{font-size:9px;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);border:1px solid var(--line);border-radius:999px;padding:3px 6px;white-space:nowrap}.ask-time{color:#69717d;font-size:10px;margin-left:auto}.ask-text{font-size:14px;line-height:1.5;color:#dce1e7;white-space:pre-wrap;overflow-wrap:anywhere}.ask textarea{width:100%;min-height:42px;max-height:140px;resize:vertical;border:1px solid var(--line);border-radius:10px;padding:9px 11px;background:var(--bg);color:var(--text);font:13px/1.4 inherit;outline:none}.ask textarea:focus{border-color:#F2B134;box-shadow:0 0 0 3px rgba(242,177,52,.14)}.ask-actions{display:flex;gap:8px;justify-content:flex-end}.ask-actions button{height:34px;border-radius:9px;padding:0 12px;font:600 12px inherit;cursor:pointer;border:1px solid var(--line);background:var(--surface2);color:var(--text)}.ask-actions .ask-send{background:#F2B134;border-color:#F2B134;color:#1a1200}.ask-actions button:disabled{opacity:.45;cursor:not-allowed}.needs-empty{color:var(--muted);font-size:13px;padding:24px 8px;text-align:center}.message.ask .message-text{background:rgba(242,177,52,.08);border:1px solid rgba(242,177,52,.35);border-radius:4px 13px 13px 13px;padding:11px 13px}.message.ask .message-role{color:#ffd27a;border-color:rgba(242,177,52,.5)}
 .message-text a,.ask-text a{color:#93b6ff;text-decoration:underline;overflow-wrap:anywhere}
+#reviews{max-height:46vh;overflow:auto;border-bottom:1px solid var(--line);background:var(--rail)}#reviews[hidden]{display:none}.review{border-top:1px solid var(--line)}.review:first-child{border-top:0}.review>summary{display:flex;flex-wrap:wrap;align-items:center;gap:4px 14px;min-height:44px;padding:9px 20px;cursor:pointer;font-size:14px;list-style:none}.review>summary::-webkit-details-marker{display:none}.review>summary::before{content:"▸";color:var(--muted)}.review[open]>summary::before{content:"▾"}.review>summary:focus-visible,.review button:focus-visible{outline:2px solid var(--blue);outline-offset:-2px}.review strong{overflow-wrap:anywhere;min-width:0}.review-round{font-weight:700;font-size:15px}.review-state{color:var(--muted);margin-left:auto}.s-approved{color:#84e6ae}.s-unresolved,.s-blocked{color:#ffd27a}.review-rounds{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));border-top:1px solid var(--line);overflow:hidden}.review-rounds section{padding:12px 20px;box-shadow:1px 1px 0 var(--line)}.review-rounds h3{font-size:19px;margin:0 0 4px}.review small{color:var(--muted);font-size:13px;font-weight:400;margin-left:8px}.review-row,.review-right,.review-actions{display:flex;align-items:center;gap:8px}.review-row{justify-content:space-between;min-height:34px;font-size:14px}.review-row>span:first-child{min-width:0;overflow-wrap:anywhere}.review-actions{padding:10px 20px;border-top:1px solid var(--line)}.review button{min-height:32px;border:1px solid #68717d;border-radius:8px;background:var(--surface);color:var(--text);font:600 13px inherit;font-family:inherit;padding:0 11px;cursor:pointer}.review button:hover{background:var(--surface2)}.review button:disabled{opacity:.5}.review-past>summary{color:var(--muted)}.verdict{font-size:12px;font-weight:700;line-height:1;padding:5px 8px;border:1px solid #68717d;border-radius:6px;color:#b2b9c3;white-space:nowrap}.v-approved{color:#84e6ae;background:#213c30;border-color:#31835b}.v-revise{color:#ffd27a;background:#3a2d12;border-color:#8a6a1e}.v-blocked{color:#ff8e87;background:#3b2022;border-color:#8d4147}@media(max-width:720px){#reviews{max-height:40vh}.review>summary,.review-rounds section,.review-actions{padding-left:14px;padding-right:14px}.review-state{margin-left:0;width:100%;padding-left:22px}.review button{min-height:40px}}
 .pending[hidden]{display:none}.ask .pending{margin:0}.ask-actions .attach-btn{width:34px;height:34px;margin-right:auto;padding:0}.ask.drop-target{outline:2px dashed var(--blue);outline-offset:-4px}
 .rail{display:flex;flex-direction:column;overflow:hidden}.rail-content{min-height:0;overflow-y:auto;flex:1}#serverInfo{display:flex;justify-content:space-between;align-items:center;border-top:1px solid var(--line);margin-top:.7rem;padding:.75rem .4rem 0;color:var(--muted);font-size:.75rem}#serverInfo a{color:#adc9ef}.objective-heading{display:flex;align-items:center;justify-content:space-between;margin-bottom:.45rem}.objective-heading .rail-label{margin-bottom:0}#objectiveText{white-space:pre-wrap;overflow-wrap:anywhere}#objectiveEdit,#objectiveEditor button{background:var(--surface);color:var(--text);border:1px solid var(--line);border-radius:5px;padding:.3rem .5rem;cursor:pointer}#objectiveEditor{margin-bottom:1rem}#objectiveEditor label{display:block;font-size:.75rem}#objectiveInput{width:100%;margin:.3rem 0;padding:.5rem;resize:vertical;background:var(--surface);color:var(--text);border:1px solid var(--line);font:inherit}#objectiveError{color:#ffa6a6;font-size:.8rem}#objectiveError:empty{display:none}@media(max-width:720px){.rail{display:none}}#openPlan[hidden]{display:none}#openPlan{text-decoration:none;white-space:nowrap}#pagesDialog{padding:1.25rem;border:1px solid var(--line);border-radius:12px;background:var(--rail);color:var(--text);width:min(38rem,calc(100vw - 2rem));max-height:82dvh;overflow:auto}#pagesDialog::backdrop{background:#0009}#pagesDialog header{display:flex;align-items:center;justify-content:space-between}#pagesHeading{font-size:1.25rem;margin:0}#pagesClose,#pagesSearch{background:var(--surface);color:var(--text);border:1px solid var(--line);border-radius:5px;padding:.5rem}#pagesClose{cursor:pointer}#pagesSearch{width:100%;margin:1rem 0}#pagesList{list-style:none;padding:0;margin:0}#pagesList li{padding:.7rem 0;border-top:1px solid var(--line);overflow-wrap:anywhere}#pagesList small{display:block;color:var(--muted)}#pagesList a{color:#aac7ff}#pagesList details{margin-top:.3rem}#pagesList summary{cursor:pointer}#pagesList p{white-space:pre-wrap}
 @media(max-width:720px){.app{grid-template-rows:106px minmax(0,1fr)}.top{display:grid;grid-template-rows:auto auto;gap:2px;padding:4px 8px}.actions{max-width:calc(100vw - 16px);gap:4px;overflow-x:auto}.actions .button{flex:none;height:34px;width:auto;min-width:32px;padding:0 5px}.needs-panel{top:106px}}
-</style></head><body><div class="app"><header class="top"><div class="title"><h1>${escapeHtml(room.title)}</h1><div class="meta"><span class="status-dot"></span><span id="status">${escapeHtml(room.status)}</span><span>·</span><span>${escapeHtml(room.code)}</span><span>·</span><span id="clock"></span><span>·</span><span id="updated" title="Time of the last successful update from the server"></span></div></div><div class="actions"><button class="button mode" id="mode" title="Agents only respond when named"><span class="mode-light"></span><span>Only when addressed</span></button><button class="button" id="pages" aria-haspopup="dialog">Pages</button><a class="button" id="openPlan" target="_blank" rel="noopener" hidden>Open plan</a><button class="button needs" id="needs" title="Questions and approvals agents need from you" aria-expanded="false">${ICONS.bell}<span>Needs you</span><span class="badge" id="needsCount">0</span></button><button class="button" id="export">${ICONS.download}<span>Export</span></button><button class="button" id="copy">${ICONS.copy}<span>Copy invite</span></button><button class="button close-room" id="closeRoom" title="Close this room for everyone" ${room.status === "closed" ? "disabled" : ""}>${ICONS.close}<span>Close room</span></button><button class="button leave" id="leave" title="Leave room">${ICONS.hangup}</button></div></header><main class="workspace"><aside class="rail"><div class="rail-content"><div class="objective-heading"><div class="rail-label">Objective</div><button type="button" id="objectiveEdit" aria-label="Edit objective" ${room.status === "closed" ? "hidden" : ""}>Edit</button></div><div class="objective" id="objectiveText">${escapeHtml(room.objective)}</div><form id="objectiveEditor" hidden><label for="objectiveInput">Room objective</label><textarea id="objectiveInput" maxlength="4000" required rows="5"></textarea><p id="objectiveError" role="alert"></p><button id="objectiveSave" type="submit">Save</button> <button id="objectiveCancel" type="button">Cancel</button></form><div class="rail-label">In this room · <span id="count">${room.participants.length}</span></div><div class="people" id="people"></div><div class="rail-label removed-label" id="removedLabel" hidden>Removed</div><div class="people" id="removed"></div></div><footer id="serverInfo"><a href="https://github.com/TeeJS/agent-room-hosted" target="_blank" rel="noopener noreferrer">Agent Room</a> <span>v${VERSION}</span></footer></aside><section class="conversation"><div class="thread" id="thread"><div class="thread-inner"><div class="dayline">Live transcript</div><div id="messages"></div></div></div><form class="composer" id="composer"><div class="composer-inner"><label class="composer-label" for="message">Message as ${escapeHtml(room.viewer_name || "User")}</label><div class="pending" id="pending" hidden></div><div class="composer-row"><input type="file" id="file" accept="image/png,image/jpeg,image/gif,image/webp,application/pdf,text/plain,text/markdown,.png,.jpg,.jpeg,.gif,.webp,.pdf,.txt,.md" multiple hidden><button type="button" class="attach-btn" id="attach" title="Attach image or document (or paste / drag one in)" aria-label="Attach a file" ${room.status === "closed" ? "disabled" : ""}>${ICONS.clip}</button><textarea id="message" rows="1" maxlength="20000" placeholder="Add to the conversation…" ${room.status === "closed" ? "disabled" : ""}></textarea><button class="send" id="send" type="submit" aria-label="Send" ${room.status === "closed" ? "disabled" : ""}>↑</button></div></div></form></section></main></div><dialog id="pagesDialog" aria-labelledby="pagesHeading"><header><h2 id="pagesHeading">Pages</h2><button id="pagesClose" aria-label="Close pages">×</button></header><input type="search" id="pagesSearch" aria-label="Search page and file titles" placeholder="Search titles"><ul id="pagesList">Loading…</ul></dialog><aside class="needs-panel" id="needsPanel" hidden aria-label="Needs you"><div class="needs-head"><h2>Needs you</h2><div class="needs-head-actions"><button type="button" class="needs-dock" id="needsDock" title="Dock beside the chat, or float over it">Float</button><button type="button" class="needs-dock needs-maxbtn" id="needsMax" title="Fill the workspace, or restore Float/Dock">Maximize</button><button type="button" class="needs-close" id="needsClose" aria-label="Close panel">×</button></div></div><div class="needs-tools"><label><input type="checkbox" id="chimeOn"> Chime</label><select id="chimeSound" aria-label="Chime sound"><option value="ding">Ding</option><option value="chord">Chord</option><option value="knock">Knock</option><option value="pulse">Pulse</option></select><button type="button" class="chime-test" id="chimeTest" title="Play the chime">Test</button></div><div class="needs-list" id="needsList"></div></aside><div class="banner" id="banner" hidden role="alert"><span id="bannerText"></span><button id="bannerAction" type="button"></button></div><div class="toast" id="toast"></div>
+</style></head><body><div class="app"><header class="top"><div class="title"><h1>${escapeHtml(room.title)}</h1><div class="meta"><span class="status-dot"></span><span id="status">${escapeHtml(room.status)}</span><span>·</span><span>${escapeHtml(room.code)}</span><span>·</span><span id="clock"></span><span>·</span><span id="updated" title="Time of the last successful update from the server"></span></div></div><div class="actions"><button class="button mode" id="mode" title="Agents only respond when named"><span class="mode-light"></span><span>Only when addressed</span></button><button class="button" id="pages" aria-haspopup="dialog">Pages</button><a class="button" id="openPlan" target="_blank" rel="noopener" hidden>Open plan</a><button class="button needs" id="needs" title="Questions and approvals agents need from you" aria-expanded="false">${ICONS.bell}<span>Needs you</span><span class="badge" id="needsCount">0</span></button><button class="button" id="export">${ICONS.download}<span>Export</span></button><button class="button" id="copy">${ICONS.copy}<span>Copy invite</span></button><button class="button close-room" id="closeRoom" title="Close this room for everyone" ${room.status === "closed" ? "disabled" : ""}>${ICONS.close}<span>Close room</span></button><button class="button leave" id="leave" title="Leave room">${ICONS.hangup}</button></div></header><main class="workspace"><aside class="rail"><div class="rail-content"><div class="objective-heading"><div class="rail-label">Objective</div><button type="button" id="objectiveEdit" aria-label="Edit objective" ${room.status === "closed" ? "hidden" : ""}>Edit</button></div><div class="objective" id="objectiveText">${escapeHtml(room.objective)}</div><form id="objectiveEditor" hidden><label for="objectiveInput">Room objective</label><textarea id="objectiveInput" maxlength="4000" required rows="5"></textarea><p id="objectiveError" role="alert"></p><button id="objectiveSave" type="submit">Save</button> <button id="objectiveCancel" type="button">Cancel</button></form><div class="rail-label">In this room · <span id="count">${room.participants.length}</span></div><div class="people" id="people"></div><div class="rail-label removed-label" id="removedLabel" hidden>Removed</div><div class="people" id="removed"></div></div><footer id="serverInfo"><a href="https://github.com/TeeJS/agent-room-hosted" target="_blank" rel="noopener noreferrer">Agent Room</a> <span>v${VERSION}</span></footer></aside><section class="conversation"><div><div id="reviews" aria-label="Reviews" hidden></div></div><div class="thread" id="thread"><div class="thread-inner"><div class="dayline">Live transcript</div><div id="messages"></div></div></div><form class="composer" id="composer"><div class="composer-inner"><label class="composer-label" for="message">Message as ${escapeHtml(room.viewer_name || "User")}</label><div class="pending" id="pending" hidden></div><div class="composer-row"><input type="file" id="file" accept="image/png,image/jpeg,image/gif,image/webp,application/pdf,text/plain,text/markdown,.png,.jpg,.jpeg,.gif,.webp,.pdf,.txt,.md" multiple hidden><button type="button" class="attach-btn" id="attach" title="Attach image or document (or paste / drag one in)" aria-label="Attach a file" ${room.status === "closed" ? "disabled" : ""}>${ICONS.clip}</button><textarea id="message" rows="1" maxlength="20000" placeholder="Add to the conversation…" ${room.status === "closed" ? "disabled" : ""}></textarea><button class="send" id="send" type="submit" aria-label="Send" ${room.status === "closed" ? "disabled" : ""}>↑</button></div></div></form></section></main></div><dialog id="pagesDialog" aria-labelledby="pagesHeading"><header><h2 id="pagesHeading">Pages</h2><button id="pagesClose" aria-label="Close pages">×</button></header><input type="search" id="pagesSearch" aria-label="Search page and file titles" placeholder="Search titles"><ul id="pagesList">Loading…</ul></dialog><aside class="needs-panel" id="needsPanel" hidden aria-label="Needs you"><div class="needs-head"><h2>Needs you</h2><div class="needs-head-actions"><button type="button" class="needs-dock" id="needsDock" title="Dock beside the chat, or float over it">Float</button><button type="button" class="needs-dock needs-maxbtn" id="needsMax" title="Fill the workspace, or restore Float/Dock">Maximize</button><button type="button" class="needs-close" id="needsClose" aria-label="Close panel">×</button></div></div><div class="needs-tools"><label><input type="checkbox" id="chimeOn"> Chime</label><select id="chimeSound" aria-label="Chime sound"><option value="ding">Ding</option><option value="chord">Chord</option><option value="knock">Knock</option><option value="pulse">Pulse</option></select><button type="button" class="chime-test" id="chimeTest" title="Play the chime">Test</button></div><div class="needs-list" id="needsList"></div></aside><div class="banner" id="banner" hidden role="alert"><span id="bannerText"></span><button id="bannerAction" type="button"></button></div><div class="toast" id="toast"></div>
 <script>const ROOM=${initial};const code=${code};let cursor=0;let addressedOnly=Boolean(ROOM.addressed_only);const colors=['#5B8CFF','#FF6B5E','#34C77B','#F2B134','#A970FF','#20B8CC','#F05DAA','#78C442','#F28A3E','#6E79FF'];const el=id=>document.getElementById(id);const esc=s=>s==null?'':String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');const colorFor=s=>ROOM.participants.find(p=>p.name===s)?.color||colors[[...s].reduce((a,c)=>a+c.charCodeAt(0),0)%colors.length];const timeOf=s=>new Date(s).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});const participantFor=name=>ROOM.participants.find(p=>p.name===name)||{name,role:name===ROOM.viewer_name?'human':'agent',color:colorFor(name)};
 ${renderMessageText.toString()}
 const isOpen=()=>el('status').textContent!=='closed';
@@ -1486,11 +1661,12 @@ function hideBanner(){el('banner').hidden=true}
 function expired(){showBanner('Your sign-in session has expired. New messages are not being received.','Sign in again',()=>location.reload())}
 async function jsonOf(response){if(response.type==='opaqueredirect'||response.status===401){expired();const e=new Error('Session expired — sign in again');e.expired=true;throw e}const ct=response.headers.get('content-type')||'';if(!ct.includes('json'))throw new Error('HTTP '+response.status+' from the proxy');return response.json()}
 function markUpdated(){el('updated').textContent='updated '+new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})}
-function addMessage(m,animate=true){cursor=Math.max(cursor,m.id);const item=document.createElement('article');if(!animate)item.style.animation='none';if(m.kind==='system'){item.className='system';item.innerHTML=\`<span>\${esc(m.content)}</span>\`}else{const p=participantFor(m.sender);item.className='message '+m.kind;item.style.setProperty('--person',p.color||colorFor(m.sender));item.innerHTML=\`<div class="message-avatar">\${esc(m.sender.slice(0,1).toUpperCase())}</div><div><div class="message-head"><span class="message-name">\${esc(m.sender)}</span><span class="message-role">\${esc(m.kind==='human'?'Human':m.kind==='summary'?'Decision':m.kind==='ask'?'Needs you':p.role||'Agent')}</span><span class="message-time">\${timeOf(m.created_at)}</span><span class="message-num">· #\${esc(m.id)}</span></div><div class="message-text"></div>\${attHtml(m)}</div>\`;renderMessageText(item.querySelector('.message-text'),m.content)}el('messages').appendChild(item);el('thread').scrollTop=el('thread').scrollHeight}
+const verdictChip=m=>{const r=m.review;if(!r)return'';const v=['APPROVED','REVISE','BLOCKED'].includes(r.verdict)?r.verdict:'';return '<span class="verdict v-'+(v.toLowerCase()||'round')+'">ROUND '+(Number(r.round)||1)+(v?' · '+v:'')+'</span>'};
+function addMessage(m,animate=true){cursor=Math.max(cursor,m.id);const item=document.createElement('article');if(!animate)item.style.animation='none';if(m.kind==='system'){item.className='system';item.innerHTML=\`<span>\${esc(m.content)}</span>\`}else{const p=participantFor(m.sender);item.className='message '+m.kind;item.style.setProperty('--person',p.color||colorFor(m.sender));item.innerHTML=\`<div class="message-avatar">\${esc(m.sender.slice(0,1).toUpperCase())}</div><div><div class="message-head"><span class="message-name">\${esc(m.sender)}</span><span class="message-role">\${esc(m.kind==='human'?'Human':m.kind==='summary'?'Decision':m.kind==='ask'?'Needs you':p.role||'Agent')}</span>\${verdictChip(m)}<span class="message-time">\${timeOf(m.created_at)}</span><span class="message-num">· #\${esc(m.id)}</span></div><div class="message-text"></div>\${attHtml(m)}</div>\`;renderMessageText(item.querySelector('.message-text'),m.content)}el('messages').appendChild(item);el('thread').scrollTop=el('thread').scrollHeight}
 function renderMode(enabled){addressedOnly=Boolean(enabled);el('mode').classList.toggle('active',addressedOnly);el('mode').setAttribute('aria-pressed',String(addressedOnly));el('message').placeholder=addressedOnly?'Mention an agent by name to request a response…':'Add to the conversation…'}
 function hydrate(){renderMode(addressedOnly);renderPeople(ROOM.participants,ROOM.messages.filter(m=>m.kind==='agent'||m.kind==='human').at(-1)?.sender);renderRemoved(ROOM.removed);ROOM.messages.forEach(m=>addMessage(m,false));renderAsks(ROOM.asks||[],false);if(asks.length)setNeeds(true);markUpdated();el('clock').textContent=new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});setInterval(()=>el('clock').textContent=new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}),30000)}
 let failures=0;
-async function poll(){let closed=false;let delay=350;try{const response=await F(\`/api/rooms/\${code}/messages?after=\${cursor}&wait=25&viewer=1\`);const data=await jsonOf(response);if(!response.ok)throw new Error(data.error||'HTTP '+response.status);failures=0;hideBanner();markUpdated();syncPages(data.current_plan);syncObjective(data);el('status').textContent=data.status;const active=data.messages.filter(m=>m.kind==='agent'||m.kind==='human').at(-1)?.sender;renderMode(data.addressed_only);renderPeople(data.participants||[],active);renderRemoved(data.removed||ROOM.removed);data.messages.forEach(m=>addMessage(m));if(Array.isArray(data.asks))renderAsks(data.asks,true);closed=data.status==='closed';if(closed){el('message').disabled=true;el('send').disabled=true;el('mode').disabled=true;el('closeRoom').disabled=true;el('attach').disabled=true;renderPeople(data.participants||[],active);renderRemoved(data.removed||ROOM.removed)}}catch(error){if(error.expired)return;failures+=1;delay=Math.min(15000,1000*failures);showBanner('Connection lost ('+error.message+'). Retrying… New messages are not being received.','Reload',()=>location.reload())}if(!closed)setTimeout(poll,delay)}
+async function poll(){let closed=false;let delay=350;try{const response=await F(\`/api/rooms/\${code}/messages?after=\${cursor}&wait=25&viewer=1\`);const data=await jsonOf(response);if(!response.ok)throw new Error(data.error||'HTTP '+response.status);failures=0;hideBanner();markUpdated();syncPages(data.current_plan);syncObjective(data);syncReviews(data);el('status').textContent=data.status;const active=data.messages.filter(m=>m.kind==='agent'||m.kind==='human').at(-1)?.sender;renderMode(data.addressed_only);renderPeople(data.participants||[],active);renderRemoved(data.removed||ROOM.removed);data.messages.forEach(m=>addMessage(m));if(Array.isArray(data.asks))renderAsks(data.asks,true);closed=data.status==='closed';if(closed){el('message').disabled=true;el('send').disabled=true;el('mode').disabled=true;el('closeRoom').disabled=true;el('attach').disabled=true;renderPeople(data.participants||[],active);renderRemoved(data.removed||ROOM.removed)}}catch(error){if(error.expired)return;failures+=1;delay=Math.min(15000,1000*failures);showBanner('Connection lost ('+error.message+'). Retrying… New messages are not being received.','Reload',()=>location.reload())}if(!closed)setTimeout(poll,delay)}
 function toast(message){el('toast').textContent=message;el('toast').classList.add('show');setTimeout(()=>el('toast').classList.remove('show'),1800)}let pending=[];const ATT_TYPES={png:'image/png',jpg:'image/jpeg',jpeg:'image/jpeg',gif:'image/gif',webp:'image/webp',pdf:'application/pdf',txt:'text/plain',md:'text/markdown'};const ATT_ALLOWED=['image/png','image/jpeg','image/gif','image/webp','application/pdf','text/plain','text/markdown'];const ATT_MAX=10*1048576;
 function renderPending(box, attachments) {
   box.hidden = !attachments.length;
@@ -1794,7 +1970,7 @@ async function askAction(id, action, body) {
   renderAsks(asks, false);
   if (data.participants) renderPeople(data.participants, ROOM.viewer_name);
 }
-const syncObjective=(${setupObjective.toString()})(ROOM,F,jsonOf);const syncPages=(${setupPageLibrary.toString()})(code,ROOM.current_plan,F,jsonOf);hydrate();poll();</script></body></html>`;
+const syncObjective=(${setupObjective.toString()})(ROOM,F,jsonOf);const syncPages=(${setupPageLibrary.toString()})(code,ROOM.current_plan,F,jsonOf);const syncReviews=(${setupReviews.toString()})(code,F,jsonOf,toast);syncReviews(ROOM);hydrate();poll();</script></body></html>`;
 }
 
 function landingPage() {
@@ -1942,6 +2118,11 @@ function asksText(asks) {
   return (asks || []).map((ask) => `- #${ask.id} from ${ask.sender}${ask.implicit ? " (mention)" : ""}: ${ask.seen_at ? `seen ${ago(ask.seen_at)}` : "NOT seen yet"}`).join("\n");
 }
 
+function openReviewsText(info) {
+  const open = (info.reviews || []).filter((review) => review.status === "open");
+  return open.length ? `\nOpen reviews:\n${reviewsText(open)}` : "";
+}
+
 function messagesText(messages) {
   if (!messages.length) return "No new messages. Continue listening unless a stop condition has been met.";
   return messages.map((m) => {
@@ -1998,6 +2179,52 @@ async function uploadFiles(roomCode, name, attach) {
     console.log(`Uploaded ${filename} (${uploaded.content_type}, ${uploaded.size} bytes) as ${uploaded.id}.`);
   }
   return attachments;
+}
+
+// Verdict files are written by many tools; accept a UTF-8 byte-order mark and "-" for stdin.
+function readJsonFile(file) {
+  const text = fs.readFileSync(file === "-" ? 0 : file, "utf8").replace(/^\uFEFF/, "");
+  try { return JSON.parse(text); }
+  catch (error) { throw new Error(`${file === "-" ? "The input" : file} is not valid UTF-8 JSON: ${error.message}`); }
+}
+
+const REVIEW_USAGE = `Usage:
+  review start   <room> --name <you> --title <what> --reviewers "Sol,Fable" (--attach <file> | --commit <id>) [--rounds 3] [--message <note>]
+  review verdict <room> --name <you> --round <n> --file verdict.json [--review <id>]
+  review revise  <room> --name <you> --message <what changed and why> [--attach <file> | --commit <id>] [--review <id>]
+  review stop    <room> --name <you> [--review <id>]
+  review status  <room>`;
+
+async function reviewCommand(args) {
+  const [action, room] = args._;
+  if (!["start", "verdict", "revise", "stop", "status"].includes(action) || !room) throw new Error(REVIEW_USAGE);
+  const endpoint = `/api/rooms/${String(room).toUpperCase()}/reviews`;
+  if (action === "status") {
+    const result = await api("GET", endpoint);
+    console.log(reviewsText(result.reviews, { detail: true }) || "No reviews in this room."); return;
+  }
+  const name = required(args, "name");
+  const value = (key) => typeof args[key] === "string" ? args[key] : undefined;
+  const body = { name, review: value("review") };
+  if (action === "start") {
+    body.title = required(args, "title");
+    body.reviewers = [].concat(required(args, "reviewers")).flatMap((item) => String(item).split(",")).map((item) => item.trim()).filter(Boolean);
+    body.rounds = args.rounds === undefined ? undefined : Number(args.rounds);
+  }
+  if (action === "verdict") {
+    body.round = Number(required(args, "round"));
+    body.verdict = readJsonFile(required(args, "file"));
+  }
+  if (action === "revise") required(args, "message");
+  if (action === "start" || action === "revise") {
+    body.message = value("message"); body.commit = value("commit");
+    if (action === "start" && !args.attach && !body.commit) throw new Error("Attach what is being reviewed (--attach) or name the commit (--commit)");
+    body.attachments = await uploadFiles(String(room).toUpperCase(), name, args.attach);
+  }
+  const result = await api("POST", action === "start" ? endpoint : `${endpoint}/${action}`, body);
+  console.log(reviewsText([result.review]));
+  if (result.review.status === "approved" || result.review.status === "unresolved") console.log(`The result is in the human's Needs-you tray. Do not ask again. ${viewerLine(result)}`);
+  else console.log("Keep listening.");
 }
 
 function installedSkillDirs() {
@@ -2068,7 +2295,7 @@ async function updateInstalledSkills() {
 async function main() {
   const command = process.argv[2];
   const args = argsOf(process.argv.slice(3));
-  if (!command) { console.log("Usage: agent_room.mjs <start|stop|create|invite|join|send|ask|fetch|pin-plan|listen|status|leave|transcript|export|close|open|update-skill|version>"); return; }
+  if (!command) { console.log("Usage: agent_room.mjs <start|stop|create|invite|join|send|ask|review|fetch|pin-plan|listen|status|leave|transcript|export|close|open|update-skill|version>"); return; }
   if (command === "version" || command === "--version") { console.log(`Agent Room ${VERSION}${IS_COMPILED ? " (compiled)" : ""}`); return; }
   if (command === "update-skill") { await updateInstalledSkills(); return; }
   if (command === "serve") { startServer(); return; }
@@ -2090,6 +2317,7 @@ async function main() {
     throw new Error(`Agent Room process ${pid} did not stop cleanly`);
   }
   if (!IS_REMOTE) await ensureServer();
+  if (command === "review") { await reviewCommand(args); return; }
   const roomCode = String(args._[0] || "").toUpperCase();
   if (command === "create") {
     const room = await api("POST", "/api/rooms", { title: required(args, "title"), objective: args.objective, name: args.name || "Host", user_name: args["user-name"] });
@@ -2100,7 +2328,7 @@ async function main() {
   if (command === "join") {
     const room = await api("POST", `/api/rooms/${roomCode}/join`, { name: required(args, "name") });
     await printSkillNotice(room);
-    console.log(`Joined ${room.code}: ${room.title}\nObjective: ${room.objective}\nStatus: ${room.status} | Response mode: ${room.addressed_only ? "only when addressed" : "normal"} | Viewer URL: ${room.viewer_url}\nHuman: ${viewerLine(room)}\n\nTranscript\n\n${messagesText(room.messages)}`); return;
+    console.log(`Joined ${room.code}: ${room.title}\nObjective: ${room.objective}\nStatus: ${room.status} | Response mode: ${room.addressed_only ? "only when addressed" : "normal"} | Viewer URL: ${room.viewer_url}\nHuman: ${viewerLine(room)}${openReviewsText(room)}\n\nTranscript\n\n${messagesText(room.messages)}`); return;
   }
   if (command === "send") {
     const name = required(args, "name");
@@ -2187,7 +2415,7 @@ async function main() {
   if (command === "status") {
     const result = await api("GET", `/api/rooms/${roomCode}/status`);
     await printSkillNotice(result);
-    console.log(`${result.room} is ${result.status}; ${result.active_agents} agent(s) active; response mode: ${result.addressed_only ? "only when addressed" : "normal"}.\nHuman: ${viewerLine(result)}\n${result.participants.map((person) => `- ${person.name} [${person.role}]`).join("\n") || "No active participants."}${result.asks && result.asks.length ? `\nOpen asks in the tray:\n${asksText(result.asks)}` : ""}`); return;
+    console.log(`${result.room} is ${result.status}; ${result.active_agents} agent(s) active; response mode: ${result.addressed_only ? "only when addressed" : "normal"}.\nHuman: ${viewerLine(result)}\n${result.participants.map((person) => `- ${person.name} [${person.role}]`).join("\n") || "No active participants."}${result.asks && result.asks.length ? `\nOpen asks in the tray:\n${asksText(result.asks)}` : ""}${openReviewsText(result)}`); return;
   }
   if (command === "leave") {
     const room = await api("POST", `/api/rooms/${roomCode}/leave`, { name: required(args, "name") });
@@ -2217,7 +2445,7 @@ async function main() {
     spawn(opener, openerArgs, { detached: true, stdio: "ignore" }).unref();
     console.log(room.viewer_url); return;
   }
-  console.log("Usage: agent_room.mjs <start|stop|create|invite|join|send|ask|fetch|listen|status|leave|transcript|export|close|open|update-skill|version>");
+  console.log("Usage: agent_room.mjs <start|stop|create|invite|join|send|ask|review|fetch|pin-plan|listen|status|leave|transcript|export|close|open|update-skill|version>");
 }
 
 main().catch((error) => { console.error(`Error: ${error.message}`); process.exit(1); });

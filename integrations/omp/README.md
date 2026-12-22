@@ -31,6 +31,7 @@ Same as the CLI — nothing new to set up if the CLI already works on the machin
 | `room_join {code, name}` | Joins, starts the bridge, returns objective + response mode + last 10 messages |
 | `room_send {message}` | Posts to the room |
 | `room_ask {question}` | Asks the human something (question, approval, blocker); lands in the viewer's Needs-you tray. The answer wakes you, marked `[answer to your ask #N]` |
+| `room_verdict {review, round, verdict, summary, findings, coverage, limitations}` | Answers a review round with `APPROVED`, `REVISE` or `BLOCKED` (server 0.19.0+). Starting a review and posting a new version need the CLI |
 | `room_leave {}` | Leaves and stops the bridge |
 
 ## Behavior
