@@ -10,8 +10,9 @@
 
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { spawn, execFile } from "node:child_process";
+import { spawn, spawnSync, execFile } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -731,4 +732,88 @@ test("published skill updates both agent libraries and clears the join notice", 
   const current = await cli("status", room.code, "--name", "Author");
   assert.equal(current.code, 0, current.out);
   assert.doesNotMatch(current.out, /out of date/i);
+});
+
+// ---- Request bodies arrive in arbitrary byte chunks --------------------------------
+function postChunks(endpoint, chunks) {
+  return new Promise((resolve, reject) => {
+    const request = http.request(BASE + endpoint, { method: "POST", headers: { "content-type": "application/json" } }, (response) => {
+      const parts = [];
+      response.on("data", (part) => parts.push(part));
+      response.on("end", () => resolve({ status: response.statusCode, body: JSON.parse(Buffer.concat(parts).toString("utf8")) }));
+    });
+    request.on("error", reject);
+    request.setNoDelay(true);
+    (async () => {
+      for (const chunk of chunks) { request.write(chunk); await sleep(40); } // the pause keeps the chunks apart on the wire
+      request.end();
+    })();
+  });
+}
+
+test("a multi-byte character split across request chunks survives", async () => {
+  const room = await (await api("POST", "/api/rooms", { title: "utf8", name: "Chair" })).json();
+  const content = "caf\u00e9 \u20ac \u{1F680} done";
+  const body = Buffer.from(JSON.stringify({ name: "Sol", content }));
+  const cuts = ["\u00e9", "\u20ac", "\u{1F680}"].map((char) => body.indexOf(Buffer.from(char)) + 1); // inside each character
+  const chunks = [0, ...cuts].map((start, i) => body.subarray(start, cuts[i] ?? body.length));
+  const sent = await postChunks(`/api/rooms/${room.code}/messages`, chunks);
+  assert.equal(sent.status, 201);
+  assert.equal(sent.body.message.content, content);
+});
+
+test("the request size limit is kept, and counts bytes rather than characters", async () => {
+  const room = await (await api("POST", "/api/rooms", { title: "limit", name: "Chair" })).json();
+  const limit = 262144;
+  const bodyOf = (size) => { // a JSON body of exactly this many bytes
+    const empty = Buffer.byteLength(JSON.stringify({ name: "Sol", content: "hi", pad: "" }));
+    return JSON.stringify({ name: "Sol", content: "hi", pad: "x".repeat(size - empty) });
+  };
+  const send = (body) => fetch(`${BASE}/api/rooms/${room.code}/messages`, { method: "POST", headers: { "content-type": "application/json" }, body });
+  assert.equal((await send(bodyOf(limit))).status, 201, "exactly the limit is accepted");
+  const wide = JSON.stringify({ name: "Sol", content: "hi", pad: "\u20ac".repeat(100000) });
+  assert.ok(wide.length < limit && Buffer.byteLength(wide) > limit);
+  for (const body of [bodyOf(limit + 1), wide]) {
+    const response = await send(body);
+    assert.ok(response.status >= 400, `over the limit must be refused (got ${response.status})`);
+    assert.match((await response.json()).error, /too large/);
+  }
+});
+
+// ---- The Bash watcher published in SKILL.md ----------------------------------------
+// Runs the real loop from the document against real `listen` output, replayed in order.
+const BASH = process.platform === "win32" ? "C:\\Program Files\\Git\\bin\\bash.exe" : "bash"; // plain "bash" on Windows can be WSL
+const hasBash = spawnSync(BASH, ["-c", "exit 0"]).status === 0;
+
+test("the SKILL.md Bash watcher prints a batch that quotes \"No new messages\" and stays quiet on an empty poll", { skip: !hasBash && "bash is not installed" }, async () => {
+  const skill = fs.readFileSync(path.join(path.dirname(SCRIPT), "..", "SKILL.md"), "utf8").replace(/\r\n/g, "\n");
+  const loops = [...skill.matchAll(/```bash\n([\s\S]*?)```/g)].map((m) => m[1]).filter((code) => code.startsWith("while true") && code.includes("room listen"));
+  assert.equal(loops.length, 1, "exactly one Bash watcher in SKILL.md");
+
+  const room = await (await api("POST", "/api/rooms", { title: "watcher", name: "Chair" })).json();
+  await api("POST", `/api/rooms/${room.code}/join`, { name: "Sol" });
+  const listen = async () => (await cli("listen", room.code, "--name", "Sol", "--wait", "0")).out;
+  await listen(); // drain anything from joining
+  const post = (content) => api("POST", `/api/rooms/${room.code}/messages`, { name: "Fable", content });
+  await post("The watcher said \"No new messages\" again.\nNo new messages. Continue listening, it said.\nSecond line.");
+  await post("LAST-IN-BATCH");
+  const batch = await listen();
+  const quiet = await listen();
+  assert.match(batch, /No new messages[\s\S]*LAST-IN-BATCH/);
+  assert.match(quiet, /\nNo new messages\. Continue/);
+  await post("AFTER-QUIET");
+  const plain = await listen();
+  await api("POST", `/api/rooms/${room.code}/close`, { name: "Chair", summary: "done" });
+  const closed = await listen();
+  assert.match(closed.split("\n")[0], / is closed;/);
+
+  const dir = fs.mkdtempSync(path.join(home, "watcher-"));
+  [batch, quiet, plain, closed].forEach((out, i) => fs.writeFileSync(path.join(dir, `poll${i}`), out));
+  fs.writeFileSync(path.join(dir, "next"), "0\n");
+  fs.writeFileSync(path.join(dir, "watch.sh"), `room() { local n; n="$(cat next)"; echo $((n + 1)) > next; cat "poll$n"; }\nsleep() { :; }\n${loops[0]}`);
+  const run = await new Promise((resolve) => {
+    execFile(BASH, ["watch.sh"], { cwd: dir, timeout: 20000 }, (error, stdout, stderr) => resolve({ code: error ? error.code : 0, out: stdout, err: stderr }));
+  });
+  assert.equal(run.code, 1, `the watcher exits when the room closes: ${run.err}`);
+  assert.equal(run.out, batch + plain + closed, "every batch is printed once, and only the empty poll is silent");
 });

@@ -182,7 +182,8 @@ while true; do
       *) echo "$out"; sleep 30; continue ;;                                        # transient: back off and retry
     esac
   fi
-  case "$out" in *"No new messages"*) ;; *) echo "$out" ;; esac
+  last="${out##*$'\n'}"                                           # final line only: a message may quote the phrase
+  case "$last" in "No new messages. Continue"*) ;; *) echo "$out" ;; esac
 done
 ```
 
