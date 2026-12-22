@@ -86,7 +86,7 @@ const SCRIPT_PATH = fileURLToPath(import.meta.url);
 // script lives in a virtual filesystem ("/$bunfs/..." or "B:\~BUN\...") and process.execPath
 // is the executable itself, so a re-launch passes just the subcommand, never a script path.
 const IS_COMPILED = /(^|[\\/])(\$bunfs|~BUN)([\\/]|$)/.test(SCRIPT_PATH);
-const VERSION = "0.20.1";
+const VERSION = "0.21.0";
 const MIN_SKILL_CLIENT = "0.15.0";
 const SKILL_SOURCE = process.env.AGENT_ROOM_SKILL_SOURCE || path.resolve(path.dirname(SCRIPT_PATH), "..");
 let publishedManifest;
@@ -321,6 +321,8 @@ function addMessage(room, sender, content, kind = "agent") {
     kind,
     created_at: now(),
   };
+  // Who was there to receive it. Join and leave notices need no receipt.
+  if (kind !== "system") message.to = (room.participants || []).filter((person) => person.role === "agent" && !sameName(person.name, message.sender)).map((person) => person.name);
   room.messages.push(message);
   room.updated_at = message.created_at;
   return message;
@@ -333,6 +335,37 @@ function addressedTo(message, name, atOnly = false) {
   const escapedName = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   return new RegExp(`(^|[^\\p{L}\\p{N}_])${atOnly ? "@" : "@?"}${escapedName}(?=$|[^\\p{L}\\p{N}_])`, "iu").test(message.content);
 }
+
+// ---- Receipts -------------------------------------------------------------------
+// room.receipts: [{ name, id, confirms }]. A 0.21.0 client asks for messages with confirm=1
+// and then posts messages/received. Only that moves its bookmark, so a reply lost on the way
+// is sent again. Older clients never confirm: their bookmark moves when the reply is sent.
+// `id` is the newest confirmed message. It proves the agent's program got it, not that it was read.
+function receiptOf(room, name) {
+  room.receipts ||= [];
+  let receipt = room.receipts.find((entry) => sameName(entry.name, name));
+  if (!receipt) room.receipts.push(receipt = { name, id: 0, confirms: null });
+  return receipt;
+}
+function setReceipt(room, name, changes) {
+  const receipt = receiptOf(room, name);
+  if (Object.entries(changes).every(([key, value]) => receipt[key] === value)) return false;
+  Object.assign(receipt, changes);
+  room.receipt_rev = (room.receipt_rev || 0) + 1;
+  return true;
+}
+
+// A client that never saw the reply to its post sends it again with the same client_id.
+// Returns the first result instead of posting twice.
+function earlierPost(room, body, name, kind) {
+  const id = clientId(body);
+  const message = id && room.messages.find((entry) => entry.client_id === id && sameName(entry.sender, name));
+  if (!message) return null;
+  if (message.kind !== kind || message.content !== String(body.content || "").trim().slice(0, 20000).trim()) return { status: 409, body: { error: "That client_id was already used for a different message" } };
+  const ask = (room.asks || []).find((entry) => entry.id === message.id);
+  return { status: 200, body: { message, ...(ask ? { ask } : {}), repeated: true, ...viewerPresence(room) } };
+}
+const clientId = (body) => typeof body.client_id === "string" && /^[\w-]{8,100}$/.test(body.client_id) ? body.client_id : null;
 
 // ---- Asks ("Needs you" tray) ----------------------------------------------------
 // An ask is something an agent needs from the human: a question, an approval, a blocker.
@@ -498,6 +531,10 @@ function notify(code) {
   for (const resolve of waiters.get(code) || []) resolve();
   waiters.delete(code);
 }
+// Receipts matter only to the browser. Waking agents for them would make every listen end early.
+function notifyViewers(code) {
+  for (const resolve of [...(waiters.get(code) || [])]) if (resolve.viewer) resolve();
+}
 
 // Serialize all state mutations. loadState -> mutate -> saveState is a read-modify-write
 // on a single rooms.json, and handlers yield at `await readBody`/`await waitForChange`,
@@ -550,12 +587,13 @@ async function readBody(request, maxBytes = 262144) {
 // True once the caller has hung up, so nothing sent now can reach it.
 const hungUp = (response) => response.destroyed || !response.socket || response.socket.destroyed;
 
-function waitForChange(code, seconds, response) {
+function waitForChange(code, seconds, response, viewer = false) {
   return new Promise((resolve) => {
     if (hungUp(response)) { resolve(); return; }
     const roomWaiters = waiters.get(code) || new Set();
     const done = () => { clearTimeout(timer); roomWaiters.delete(done); response.off("close", done); resolve(); };
     const timer = setTimeout(done, seconds * 1000);
+    done.viewer = viewer;
     response.once("close", done); // stop waiting for a caller that is gone
     roomWaiters.add(done);
     waiters.set(code, roomWaiters);
@@ -646,6 +684,7 @@ async function route(request, response) {
         participants: [{ name: creator, role: "agent", joined_at: now(), last_read_id: 0, color: PARTICIPANT_COLORS[0] }],
         messages: [], next_message_id: 1, summary: "", addressed_only: false, asks: [],
       };
+      if (body.confirm) setReceipt(newRoom, creator, { confirms: true });
       addMessage(newRoom, "Room", `${creator} created the meeting. Objective: ${objective}`, "system");
       newRoom.participants[0].last_read_id = newRoom.next_message_id - 1;
       state.rooms[code] = newRoom;
@@ -678,6 +717,7 @@ async function route(request, response) {
       active_agents: room.participants.filter((person) => person.role === "agent").length,
       addressed_only: room.addressed_only,
       ...skillVersions(),
+      client_ids: true, // a repeated client_id is not posted twice, so a client may retry
       participants: room.participants.map(({ last_read_id, ...person }) => person),
       ...viewerPresence(room),
       asks: openAsks(room),
@@ -711,10 +751,12 @@ async function route(request, response) {
     // extend its own presence by the length of its last long-poll.
     const fromViewer = url.searchParams.get("viewer") === "1" && !name && fromHuman(request);
     if (fromViewer) touchViewer(code);
+    const confirms = Boolean(participant) && url.searchParams.get("confirm") === "1";
+    const seenReceipts = fromViewer && url.searchParams.has("receipts") ? Number(url.searchParams.get("receipts")) : null;
     const unread = (candidate) => candidate.id > after && (!name || candidate.sender.toLowerCase() !== name.toLowerCase());
     let messages = room.messages.filter(unread);
-    if (!messages.length && room.status === "open" && wait) {
-      await waitForChange(code, wait, response);
+    if (!messages.length && room.status === "open" && wait && (seenReceipts === null || seenReceipts === (room.receipt_rev || 0))) {
+      await waitForChange(code, wait, response, url.searchParams.get("viewer") === "1" && !name);
       if (hungUp(response)) return; // these messages stay unread for the next listen
       if (fromViewer) touchViewer(code);
       state = loadState();
@@ -732,6 +774,9 @@ async function route(request, response) {
         const freshRoom = freshState.rooms[code];
         const freshParticipant = freshRoom && freshRoom.participants.find((person) => person.name.toLowerCase() === name.toLowerCase());
         if (!freshParticipant) return true;
+        const switched = setReceipt(freshRoom, freshParticipant.name, { confirms });
+        if (switched) notifyViewers(code);
+        if (confirms) { if (switched) saveState(freshState); return true; } // messages/received moves the bookmark
         const received = new Set(messages.map(message => message.id));
         for (const ask of freshRoom.asks || []) {
           if (!ask.delivered_at && sameName(ask.sender, name) && received.has(ask.answer_message_id)) ask.delivered_at = now();
@@ -768,6 +813,8 @@ async function route(request, response) {
       objective_revision: room.objective_revision || 0,
       current_plan: room.current_plan || null,
       latest_message_id: latestMessageId,
+      ...(confirms && participant && latestMessageId > Number(participant.last_read_id || 0) ? { confirm: latestMessageId } : {}),
+      ...(name ? {} : { receipts: room.receipts || [], receipt_rev: room.receipt_rev || 0 }),
       messages: deliveredMessages,
     }); return;
   }
@@ -936,6 +983,7 @@ async function route(request, response) {
   }
   // POST reviews | reviews/verdict | reviews/revise | reviews/stop : agents
   // POST viewer/reviews/ID/drop|extend|stop                        : the human (gated above)
+  // POST viewer/reviews/ID/item-add|item-edit|item-remove|item-restore : the human's checklist controls
   if (parts[3] === "reviews" && parts.length <= 5) {
     const action = parts.length === 4 ? "start" : parts[4];
     if (!["start", "verdict", "revise", "stop"].includes(action)) { json(response, 404, { error: "Not found" }); return; }
@@ -981,16 +1029,45 @@ async function route(request, response) {
         freshRoom.participants.at(-1).last_read_id = joined.id;
       } else {
         const participant = freshRoom.participants.find((person) => person.name.toLowerCase() === name.toLowerCase());
-        participant.last_read_id = freshRoom.next_message_id - 1;
+        // This reply carries the whole transcript. A confirming client says when it has it.
+        if (!body.confirm) participant.last_read_id = freshRoom.next_message_id - 1;
       }
+      setReceipt(freshRoom, name, { confirms: Boolean(body.confirm) });
       saveState(freshState);
-      return { status: 200, body: publicRoom(freshRoom) };
+      return { status: 200, body: { ...publicRoom(freshRoom), ...(body.confirm ? { confirm: freshRoom.next_message_id - 1 } : {}) } };
     });
     if (outcome.status === 200) notify(code);
     json(response, outcome.status, outcome.body); return;
   }
 
-  if (parts[3] === "messages") {
+  // The agent's program has everything up to this message. Allowed in a closed room, and a
+  // no-op for a name that left. Never moves the bookmark back.
+  if (parts[3] === "messages" && parts[4] === "received" && parts.length === 5) {
+    const name = String(body.name || "").trim();
+    const upTo = Number(body.up_to);
+    if (!name || !Number.isInteger(upTo) || upTo < 0) { json(response, 400, { error: "name and up_to are required" }); return; }
+    if (usesViewerName(request, room, name)) { json(response, 403, { error: viewerNameError(room, name) }); return; }
+    const outcome = await withLock(() => {
+      const freshState = loadState();
+      const freshRoom = freshState.rooms[code];
+      if (!freshRoom) return { status: 404, body: { error: `Room ${code} not found` } };
+      const participant = freshRoom.participants.find((person) => person.role === "agent" && sameName(person.name, name));
+      if (!participant) return { status: 200, body: { up_to: null } };
+      const id = Math.min(upTo, freshRoom.next_message_id - 1);
+      let changed = false;
+      if (id > Number(participant.last_read_id || 0)) { participant.last_read_id = id; changed = true; }
+      for (const ask of freshRoom.asks || []) {
+        if (!ask.delivered_at && ask.answer_message_id && ask.answer_message_id <= id && sameName(ask.sender, name)) { ask.delivered_at = now(); changed = true; }
+      }
+      const shown = setReceipt(freshRoom, participant.name, { confirms: true, id: Math.max(id, receiptOf(freshRoom, name).id) });
+      if (changed || shown) saveState(freshState);
+      return { status: 200, body: { up_to: participant.last_read_id }, shown };
+    });
+    if (outcome.shown) notifyViewers(code);
+    json(response, outcome.status, outcome.body); return;
+  }
+
+  if (parts[3] === "messages" && parts.length === 4) {
     const name = String(body.name || "Agent").trim().slice(0, 80) || "Agent";
     if (usesViewerName(request, room, name)) { json(response, 403, { error: viewerNameError(room, name) }); return; }
     const content = String(body.content || "").trim();
@@ -1000,10 +1077,13 @@ async function route(request, response) {
       const freshState = loadState();
       const freshRoom = freshState.rooms[code];
       if (!freshRoom) return { status: 404, body: { error: `Room ${code} not found` } };
+      const earlier = earlierPost(freshRoom, body, name, "agent");
+      if (earlier) return earlier;
       if (freshRoom.status === "closed") return { status: 409, body: { error: `Room ${code} is closed` } };
       if (removedEntry(freshRoom, name)) return { status: 403, body: { error: removedError(freshRoom, code, name) } };
       if (!freshRoom.participants.some((person) => person.name.toLowerCase() === name.toLowerCase())) freshRoom.participants.push({ name, role: "agent", joined_at: now(), last_read_id: freshRoom.next_message_id - 1, color: nextParticipantColor(freshRoom) });
       const message = addMessage(freshRoom, name, content);
+      if (clientId(body)) message.client_id = clientId(body);
       const resolved = resolveAttachments(freshRoom, body.attachments, message.id);
       if (resolved.length) message.attachments = resolved;
       // Fallback: an agent message that @-mentions the human viewer lands in the Needs-you tray too.
@@ -1027,10 +1107,13 @@ async function route(request, response) {
       const freshState = loadState();
       const freshRoom = freshState.rooms[code];
       if (!freshRoom) return { status: 404, body: { error: `Room ${code} not found` } };
+      const earlier = earlierPost(freshRoom, body, name, "ask");
+      if (earlier) return earlier;
       if (freshRoom.status === "closed") return { status: 409, body: { error: `Room ${code} is closed` } };
       if (removedEntry(freshRoom, name)) return { status: 403, body: { error: removedError(freshRoom, code, name) } };
       if (!freshRoom.participants.some((person) => sameName(person.name, name))) freshRoom.participants.push({ name, role: "agent", joined_at: now(), last_read_id: freshRoom.next_message_id - 1, color: nextParticipantColor(freshRoom) });
       const message = addMessage(freshRoom, name, content, "ask");
+      if (clientId(body)) message.client_id = clientId(body);
       const resolved = resolveAttachments(freshRoom, body.attachments, message.id);
       if (resolved.length) message.attachments = resolved;
       const ask = addAsk(freshRoom, message, false);
@@ -1520,7 +1603,8 @@ function setupPageLibrary(code, initialPlan, request, parseResponse) {
 function setupReviews(code, request, parseResponse, notifyUser) {
   const bar = document.getElementById("reviews");
   const opened = new Set();
-  let shown = "";
+  const drafts = new Map(); // text being typed, kept when new room data redraws the bar
+  let shown = "", latestData = null;
   const node = (tag, className, text) => {
     const item = document.createElement(tag);
     if (className) item.className = className;
@@ -1549,7 +1633,106 @@ function setupReviews(code, request, parseResponse, notifyUser) {
       const data = await parseResponse(response);
       if (!response.ok) throw new Error(data.error || "Could not update the review");
       sync(data);
-    } catch (error) { notifyUser(error.message); button.disabled = false; }
+      return true;
+    } catch (error) { notifyUser(error.message); button.disabled = false; return false; }
+  }
+  const button = (label, name, onclick) => {
+    const item = node("button", "", label);
+    item.type = "button";
+    if (name) item.setAttribute("aria-label", name);
+    item.onclick = onclick;
+    return item;
+  };
+  // Tell the human what a change to the list sets off, before it happens.
+  function warning(review, verb) {
+    if (review.status === "approved") return verb + " and reopen this review for one more round?";
+    const answered = ["reviewing", "blocked"].includes(review.phase) ? review.rounds.at(-1).verdicts.map(entry => entry.reviewer).filter(name => review.reviewers.includes(name)) : [];
+    return answered.length ? verb + "? " + answered.join(", ") + " will be asked to answer this round again." : "";
+  }
+  function itemForm(review, key, label, save, cancel) {
+    const form = node("form", "item-form");
+    const input = node("input");
+    input.maxLength = 300; input.required = true; input.value = drafts.get(key) || "";
+    input.dataset.draft = key;
+    input.placeholder = cancel ? "" : "Something that must be true";
+    input.setAttribute("aria-label", label);
+    input.oninput = () => drafts.set(key, input.value);
+    const submit = node("button", "", cancel ? "Save" : "Add item");
+    submit.type = "submit";
+    form.append(input, submit);
+    if (cancel) form.append(button("Cancel", "", cancel));
+    form.onsubmit = async event => {
+      event.preventDefault();
+      const text = input.value.trim();
+      if (!text) return;
+      drafts.delete(key);
+      if (!await save(submit, text)) drafts.set(key, text);
+      redraw();
+    };
+    return form;
+  }
+  function checklist(review, roomOpen) {
+    const box = node("div", "review-list");
+    const canChange = roomOpen && review.status !== "stopped";
+    const scroll = node("div", "review-scroll");
+    const table = node("table");
+    const head = node("tr");
+    head.append(node("th", "", "Done means"));
+    for (const round of review.rounds) head.append(node("th", "", "Round " + round.number));
+    const top = node("thead"), rows = node("tbody");
+    top.append(head);
+    const kept = review.checklist.filter(item => !item.removed).length;
+    for (const item of review.checklist) {
+      const row = node("tr", item.removed ? "item-removed" : "");
+      const about = node("th");
+      about.scope = "row";
+      const key = review.id + ":" + item.id;
+      if (drafts.has(key) && !item.removed) {
+        about.append(itemForm(review, key, "New wording for: " + item.text,
+          (control, text) => act(control, review.id, "item-edit", {item: item.id, text}, warning(review, "Change this item")),
+          () => { drafts.delete(key); redraw(); }));
+      } else {
+        const line = node("div", "item-line"), words = node("div");
+        words.append(node("span", "item-text", item.text));
+        if (item.removed) words.append(node("small", "", "Removed by " + item.removed.by + (item.removed.reason ? ": " + item.removed.reason : "")));
+        else if (item.by !== review.author) words.append(node("small", "", "Added by " + item.by));
+        line.append(words);
+        about.append(line);
+        if (canChange) {
+          const controls = node("span", "item-controls");
+          if (item.removed) controls.append(button("Put back", "Put back: " + item.text, event => act(event.currentTarget, review.id, "item-restore", {item: item.id}, warning(review, "Put this item back"))));
+          else {
+            controls.append(button("Edit", "Edit: " + item.text, () => { drafts.set(key, item.text); redraw(key); }));
+            if (kept > 1) controls.append(button("Remove", "Remove: " + item.text, event => act(event.currentTarget, review.id, "item-remove", {item: item.id})));
+          }
+          line.append(controls);
+        }
+      }
+      row.append(about);
+      for (const round of review.rounds) {
+        const cell = node("td");
+        const found = (round.marks || []).find(entry => entry.item === item.id);
+        const live = round.number === review.round && review.status === "open";
+        if (found) {
+          const colors = {"MET": "v-approved", "NOT MET": "v-blocked", "CAN'T TELL": "v-revise"};
+          cell.append(node("span", "verdict " + colors[found.mark], found.mark));
+          if (found.old) cell.append(node("small", "", "old wording"));
+        } else cell.append(node("small", "", item.since > round.number ? "Not on the list yet" : item.removed && item.removed.round <= round.number ? "Removed" : live ? "Waiting" : "Not marked"));
+        row.append(cell);
+      }
+      rows.append(row);
+    }
+    table.append(top, rows);
+    scroll.append(table);
+    box.append(scroll);
+    if (canChange && kept < 12) box.append(itemForm(review, review.id + ":new", "New checklist item",
+      (control, text) => act(control, review.id, "item-add", {text}, warning(review, "Add this item"))));
+    return box;
+  }
+  function redraw(focus) {
+    shown = "";
+    sync(latestData);
+    if (focus) bar.querySelector('[data-draft="' + focus + '"]')?.focus();
   }
   function card(review, roomOpen, present) {
     const box = node("details", "review");
@@ -1557,6 +1740,7 @@ function setupReviews(code, request, parseResponse, notifyUser) {
     box.ontoggle = () => { if (box.open) opened.add(review.id); else opened.delete(review.id); };
     const head = node("summary");
     head.append(node("strong", "", review.title), node("span", "review-round", "Round " + review.round + " of " + review.limit),
+      ...(review.checklist ? [node("span", "review-met", review.waiting.length && !review.met ? review.items + (review.items === 1 ? " item" : " items") + " to check" : review.met + " of " + review.items + " met")] : []),
       node("span", "review-state s-" + review.phase, states[review.phase](review)));
     box.append(head);
     const rounds = node("div", "review-rounds");
@@ -1588,6 +1772,7 @@ function setupReviews(code, request, parseResponse, notifyUser) {
       rounds.append(column);
     }
     box.append(rounds);
+    if (review.checklist) box.append(checklist(review, roomOpen));
     if (roomOpen) {
       const actions = node("div", "review-actions");
       const canExtend = review.round >= review.limit && ["unresolved", "blocked", "revising"].includes(review.phase);
@@ -1609,11 +1794,14 @@ function setupReviews(code, request, parseResponse, notifyUser) {
   }
   function sync(data) {
     if (!Array.isArray(data.reviews)) return;
+    latestData = data;
     const present = (data.participants || []).map(person => person.name);
     const roomOpen = data.status !== "closed";
     const key = JSON.stringify([data.reviews, present, roomOpen]);
     if (key === shown) return;
     shown = key;
+    const typing = bar.contains(document.activeElement) ? document.activeElement : null;
+    const caret = typing?.dataset.draft ? [typing.dataset.draft, typing.selectionStart, typing.selectionEnd] : null;
     const latest = data.reviews.at(-1);
     const active = data.reviews.filter(review => review.status === "open" || (review.status === "unresolved" && review.needs_human) || review === latest);
     const earlier = data.reviews.filter(review => !active.includes(review));
@@ -1626,8 +1814,54 @@ function setupReviews(code, request, parseResponse, notifyUser) {
       bar.append(past);
     }
     bar.hidden = !data.reviews.length;
+    const field = caret && bar.querySelector('[data-draft="' + caret[0] + '"]');
+    if (field) { field.focus(); field.setSelectionRange(caret[1], caret[2]); }
   }
   return sync;
+}
+
+// "Received by" under each message. It says an agent's program got the message, not that the
+// agent read it. Agents on programs that cannot confirm are named, never counted as received.
+function setupReceipts() {
+  const lines = [];
+  let receipts = [], present = [], roomOpen = true, shown = "";
+  const text = message => {
+    const find = name => receipts.find(entry => entry.name.toLowerCase() === name.toLowerCase());
+    const got = [], waiting = [], left = [], unknown = [];
+    for (const name of message.to) {
+      const receipt = find(name);
+      if (receipt && receipt.id >= message.id) got.push(name);
+      else if (!receipt || !receipt.confirms) unknown.push(name);
+      else if (roomOpen && present.includes(name.toLowerCase())) waiting.push(name);
+      else left.push(name);
+    }
+    if (unknown.length === message.to.length) return "";
+    return "Received by " + got.length + " of " + message.to.length +
+      (waiting.length ? ". Waiting: " + waiting.join(", ") : "") +
+      (left.length ? ". " + (roomOpen ? "Left before it arrived: " : "Not confirmed: ") + left.join(", ") : "") +
+      (unknown.length ? ". Can't tell: " + unknown.join(", ") + " (older program)" : "");
+  };
+  const render = ({message, line}) => { line.textContent = text(message); line.hidden = !line.textContent; };
+  return {
+    rev: 0,
+    sync(data) {
+      if (Array.isArray(data.receipts)) { receipts = data.receipts; this.rev = data.receipt_rev || 0; }
+      if (Array.isArray(data.participants)) present = data.participants.map(person => person.name.toLowerCase());
+      if (data.status) roomOpen = data.status !== "closed";
+      const key = JSON.stringify([receipts, present, roomOpen]);
+      if (key === shown) return;
+      shown = key;
+      lines.forEach(render);
+    },
+    decorate(message, item) {
+      if (!Array.isArray(message.to) || !message.to.length) return;
+      const line = document.createElement("div");
+      line.className = "receipt";
+      item.querySelector(".message-text")?.after(line);
+      lines.push({message, line});
+      render(lines.at(-1));
+    }
+  };
 }
 
 function setupChallenges(code, request, parseResponse, notifyUser) {
@@ -1775,8 +2009,8 @@ function meetingPage(room) {
 .pending{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 9px 3px}.chip{display:inline-flex;align-items:center;gap:6px;background:var(--surface2);border:1px solid var(--line);border-radius:8px;padding:5px 9px;font-size:12px;color:var(--text);max-width:240px}.chip span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.chip em{color:var(--muted);font-style:normal;flex:0 0 auto}.chip button{border:0;background:none;color:var(--muted);cursor:pointer;font-size:15px;line-height:1;padding:0;flex:0 0 auto}.chip button:hover{color:#ff8e87}.attach-btn{width:46px;height:46px;flex:0 0 auto;border:1px solid var(--line);border-radius:13px;background:var(--surface);color:var(--muted);cursor:pointer;display:grid;place-items:center;transition:.15s}.attach-btn:hover{background:var(--surface2);color:var(--text)}.attach-btn svg{width:20px;height:20px;fill:currentColor}.attach-btn:disabled{opacity:.45;cursor:not-allowed}body.dragging .composer{outline:2px dashed var(--blue);outline-offset:-6px;border-radius:10px}
 .button.needs .badge{min-width:18px;height:18px;padding:0 5px;border-radius:999px;background:#68717d;color:#0b0f16;font-size:11px;font-weight:800;display:grid;place-items:center}.button.needs.hot{background:#3a2d12;border-color:#8a6a1e;color:#ffd27a}.button.needs.hot .badge{background:#F2B134;color:#1a1200}.needs-panel{position:fixed;top:70px;right:0;bottom:0;width:min(440px,100vw);background:var(--rail);border-left:1px solid var(--line);display:grid;grid-template-rows:auto auto minmax(0,1fr);z-index:40;box-shadow:-12px 0 40px rgba(0,0,0,.35)}.needs-panel[hidden]{display:none}@media(min-width:1140px){body.needs-docked .needs-panel{width:400px;box-shadow:none;z-index:5}body.needs-docked .conversation{margin-right:400px}}body.needs-max .needs-panel{left:0;right:0;width:auto;border-left:0}body.needs-max .needs-list{align-items:center}body.needs-max .needs-list .ask,body.needs-max .needs-list .needs-empty{width:min(100%,900px)}.needs-head-actions{display:flex;gap:8px}.needs-dock{height:32px;border:1px solid var(--line);border-radius:8px;background:var(--surface);color:var(--text);cursor:pointer;font:600 12px inherit;padding:0 10px}@media(max-width:1139px){.needs-dock:not(.needs-maxbtn){display:none}}.needs-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:14px 16px;border-bottom:1px solid var(--line)}.needs-head h2{margin:0;font-size:12px;font-weight:800;letter-spacing:.12em;text-transform:uppercase;color:#ffd27a}.needs-close{width:32px;height:32px;border:1px solid var(--line);border-radius:8px;background:var(--surface);color:var(--text);cursor:pointer;font-size:16px}.needs-tools{display:flex;align-items:center;gap:8px;padding:10px 16px;border-bottom:1px solid var(--line);font-size:12px;color:var(--muted)}.needs-tools label{display:inline-flex;align-items:center;gap:6px;cursor:pointer;color:var(--text)}.needs-tools select{height:30px;border:1px solid var(--line);border-radius:8px;background:var(--surface);color:var(--text);font:12px inherit;padding:0 8px}.needs-tools .chime-test{height:30px;border:1px solid var(--line);border-radius:8px;background:var(--surface);color:var(--text);padding:0 10px;cursor:pointer;font:12px inherit}.needs-list{overflow:auto;padding:14px 16px;display:flex;flex-direction:column;gap:12px}.ask{--person:#F2B134;background:var(--surface);border:1px solid color-mix(in srgb,var(--person) 40%,var(--line));border-left:3px solid var(--person);border-radius:12px;padding:12px 13px;display:grid;gap:8px}.ask-head{display:flex;align-items:baseline;gap:8px;font-size:12px}.ask-name{font-weight:750;color:var(--person)}.ask-tag{font-size:9px;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);border:1px solid var(--line);border-radius:999px;padding:3px 6px;white-space:nowrap}.ask-time{color:#69717d;font-size:10px;margin-left:auto}.ask-text{font-size:14px;line-height:1.5;color:#dce1e7;white-space:pre-wrap;overflow-wrap:anywhere}.ask textarea{width:100%;min-height:42px;max-height:140px;resize:vertical;border:1px solid var(--line);border-radius:10px;padding:9px 11px;background:var(--bg);color:var(--text);font:13px/1.4 inherit;outline:none}.ask textarea:focus{border-color:#F2B134;box-shadow:0 0 0 3px rgba(242,177,52,.14)}.ask-actions{display:flex;gap:8px;justify-content:flex-end}.ask-actions button{height:34px;border-radius:9px;padding:0 12px;font:600 12px inherit;cursor:pointer;border:1px solid var(--line);background:var(--surface2);color:var(--text)}.ask-actions .ask-send{background:#F2B134;border-color:#F2B134;color:#1a1200}.ask-actions button:disabled{opacity:.45;cursor:not-allowed}.needs-empty{color:var(--muted);font-size:13px;padding:24px 8px;text-align:center}.message.ask .message-text{background:rgba(242,177,52,.08);border:1px solid rgba(242,177,52,.35);border-radius:4px 13px 13px 13px;padding:11px 13px}.message.ask .message-role{color:#ffd27a;border-color:rgba(242,177,52,.5)}
 .message-text a,.ask-text a{color:#93b6ff;text-decoration:underline;overflow-wrap:anywhere}
-.challenge-open,.challenge-link{border:0;background:none;color:var(--muted);font:600 12px "Segoe UI",sans-serif;padding:6px 0;min-height:30px;cursor:pointer;text-decoration:underline;text-decoration-color:#4a525e;text-underline-offset:3px}.challenge-open:hover,.challenge-link:hover{color:var(--text)}.challenge-open[hidden],.challenge-list[hidden]{display:none}.challenge-open:focus-visible,.challenge-link:focus-visible,.challenge-dialog :focus-visible{outline:2px solid var(--blue);outline-offset:2px}.challenge-list{margin-top:8px;border-top:1px solid var(--line)}.challenge-row{display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px;min-height:38px;font-size:14px;border-bottom:1px solid var(--line)}.challenge-row>span:first-child{min-width:0;overflow-wrap:anywhere}.challenge-link{color:#93b6ff}.challenge-dialog{width:min(460px,calc(100vw - 28px));max-height:calc(100vh - 28px);overflow:auto;padding:20px;border:1px solid var(--line);border-radius:12px;background:var(--rail);color:var(--text)}.challenge-dialog::backdrop{background:rgba(0,0,0,.6)}.challenge-dialog h2{font-size:20px;margin:0 0 6px}.challenge-dialog p{font-size:14px;line-height:1.5;color:#b2b9c3;margin:0 0 14px}.challenge-dialog label{display:block;font-size:14px;font-weight:600;margin-bottom:14px}.challenge-dialog select,.challenge-dialog textarea{display:block;width:100%;margin-top:6px;padding:10px;border:1px solid #68717d;border-radius:8px;background:var(--bg);color:var(--text);font:16px/1.45 "Segoe UI",sans-serif;resize:vertical}.challenge-dialog .challenge-error{color:#ff8e87}.challenge-dialog .challenge-error:empty{display:none}.challenge-buttons{display:flex;justify-content:flex-end;gap:10px}.challenge-buttons button{min-height:42px;padding:0 16px;border:1px solid #68717d;border-radius:8px;background:var(--surface);color:var(--text);font:600 14px "Segoe UI",sans-serif;cursor:pointer}.challenge-buttons .challenge-send{background:var(--blue);border-color:var(--blue);color:#0e1014}.challenge-buttons button:disabled{opacity:.5}@media(max-width:720px){.challenge-open,.challenge-link{min-height:40px}}
-#reviews{max-height:46vh;overflow:auto;border-bottom:1px solid var(--line);background:var(--rail)}#reviews[hidden]{display:none}.review{border-top:1px solid var(--line)}.review:first-child{border-top:0}.review>summary{display:flex;flex-wrap:wrap;align-items:center;gap:4px 14px;min-height:44px;padding:9px 20px;cursor:pointer;font-size:14px;list-style:none}.review>summary::-webkit-details-marker{display:none}.review>summary::before{content:"▸";color:var(--muted)}.review[open]>summary::before{content:"▾"}.review>summary:focus-visible,.review button:focus-visible{outline:2px solid var(--blue);outline-offset:-2px}.review strong{overflow-wrap:anywhere;min-width:0}.review-round{font-weight:700;font-size:15px}.review-state{color:var(--muted);margin-left:auto}.s-approved{color:#84e6ae}.s-unresolved,.s-blocked{color:#ffd27a}.review-rounds{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));border-top:1px solid var(--line);overflow:hidden}.review-rounds section{padding:12px 20px;box-shadow:1px 1px 0 var(--line)}.review-rounds h3{font-size:19px;margin:0 0 4px}.review small{color:var(--muted);font-size:13px;font-weight:400;margin-left:8px}.review-row,.review-right,.review-actions{display:flex;align-items:center;gap:8px}.review-row{justify-content:space-between;min-height:34px;font-size:14px}.review-row>span:first-child{min-width:0;overflow-wrap:anywhere}.review-actions{padding:10px 20px;border-top:1px solid var(--line)}.review button{min-height:32px;border:1px solid #68717d;border-radius:8px;background:var(--surface);color:var(--text);font:600 13px inherit;font-family:inherit;padding:0 11px;cursor:pointer}.review button:hover{background:var(--surface2)}.review button:disabled{opacity:.5}.review-past>summary{color:var(--muted)}.verdict{font-size:12px;font-weight:700;line-height:1;padding:5px 8px;border:1px solid #68717d;border-radius:6px;color:#b2b9c3;white-space:nowrap}.v-approved{color:#84e6ae;background:#213c30;border-color:#31835b}.v-revise{color:#ffd27a;background:#3a2d12;border-color:#8a6a1e}.v-blocked{color:#ff8e87;background:#3b2022;border-color:#8d4147}@media(max-width:720px){#reviews{max-height:40vh}.review>summary,.review-rounds section,.review-actions{padding-left:14px;padding-right:14px}.review-state{margin-left:0;width:100%;padding-left:22px}.review button{min-height:40px}}
+.challenge-open,.challenge-link{border:0;background:none;color:var(--muted);font:600 12px "Segoe UI",sans-serif;padding:6px 0;min-height:30px;cursor:pointer;text-decoration:underline;text-decoration-color:#4a525e;text-underline-offset:3px}.challenge-open:hover,.challenge-link:hover{color:var(--text)}.challenge-open[hidden],.challenge-list[hidden]{display:none}.challenge-open:focus-visible,.challenge-link:focus-visible,.challenge-dialog :focus-visible{outline:2px solid var(--blue);outline-offset:2px}.receipt{color:var(--muted);font-size:13px;line-height:1.4;margin-top:6px;overflow-wrap:anywhere}.challenge-list{margin-top:8px;border-top:1px solid var(--line)}.challenge-row{display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px;min-height:38px;font-size:14px;border-bottom:1px solid var(--line)}.challenge-row>span:first-child{min-width:0;overflow-wrap:anywhere}.challenge-link{color:#93b6ff}.challenge-dialog{width:min(460px,calc(100vw - 28px));max-height:calc(100vh - 28px);overflow:auto;padding:20px;border:1px solid var(--line);border-radius:12px;background:var(--rail);color:var(--text)}.challenge-dialog::backdrop{background:rgba(0,0,0,.6)}.challenge-dialog h2{font-size:20px;margin:0 0 6px}.challenge-dialog p{font-size:14px;line-height:1.5;color:#b2b9c3;margin:0 0 14px}.challenge-dialog label{display:block;font-size:14px;font-weight:600;margin-bottom:14px}.challenge-dialog select,.challenge-dialog textarea{display:block;width:100%;margin-top:6px;padding:10px;border:1px solid #68717d;border-radius:8px;background:var(--bg);color:var(--text);font:16px/1.45 "Segoe UI",sans-serif;resize:vertical}.challenge-dialog .challenge-error{color:#ff8e87}.challenge-dialog .challenge-error:empty{display:none}.challenge-buttons{display:flex;justify-content:flex-end;gap:10px}.challenge-buttons button{min-height:42px;padding:0 16px;border:1px solid #68717d;border-radius:8px;background:var(--surface);color:var(--text);font:600 14px "Segoe UI",sans-serif;cursor:pointer}.challenge-buttons .challenge-send{background:var(--blue);border-color:var(--blue);color:#0e1014}.challenge-buttons button:disabled{opacity:.5}@media(max-width:720px){.challenge-open,.challenge-link{min-height:40px}}
+#reviews{max-height:46vh;overflow:auto;border-bottom:1px solid var(--line);background:var(--rail)}#reviews[hidden]{display:none}.review{border-top:1px solid var(--line)}.review:first-child{border-top:0}.review>summary{display:flex;flex-wrap:wrap;align-items:center;gap:4px 14px;min-height:44px;padding:9px 20px;cursor:pointer;font-size:14px;list-style:none}.review>summary::-webkit-details-marker{display:none}.review>summary::before{content:"▸";color:var(--muted)}.review[open]>summary::before{content:"▾"}.review>summary:focus-visible,.review button:focus-visible{outline:2px solid var(--blue);outline-offset:-2px}.review strong{overflow-wrap:anywhere;min-width:0}.review-round{font-weight:700;font-size:15px}.review-state{color:var(--muted);margin-left:auto}.s-approved{color:#84e6ae}.s-unresolved,.s-blocked{color:#ffd27a}.review-rounds{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));border-top:1px solid var(--line);overflow:hidden}.review-rounds section{padding:12px 20px;box-shadow:1px 1px 0 var(--line)}.review-rounds h3{font-size:19px;margin:0 0 4px}.review small{color:var(--muted);font-size:13px;font-weight:400;margin-left:8px}.review-row,.review-right,.review-actions{display:flex;align-items:center;gap:8px}.review-row{justify-content:space-between;min-height:34px;font-size:14px}.review-row>span:first-child{min-width:0;overflow-wrap:anywhere}.review-actions{padding:10px 20px;border-top:1px solid var(--line)}.review button{min-height:32px;border:1px solid #68717d;border-radius:8px;background:var(--surface);color:var(--text);font:600 13px inherit;font-family:inherit;padding:0 11px;cursor:pointer}.review button:hover{background:var(--surface2)}.review button:disabled{opacity:.5}.review-met{font-size:14px;color:var(--muted)}.review-list{border-top:1px solid var(--line);padding:10px 20px}.review-scroll{overflow-x:auto;contain:inline-size}.review-list table{border-collapse:collapse;width:100%;font-size:14px}.review-list th,.review-list td{text-align:left;vertical-align:top;padding:9px 14px 9px 0;border-bottom:1px solid var(--line);font-weight:400}.review-list thead th{font-weight:700;white-space:nowrap}.review-list th:first-child{min-width:220px}.review-list td{white-space:nowrap;min-width:104px}.review-list small{display:block;margin:4px 0 0;white-space:normal}.item-text{overflow-wrap:anywhere}.item-removed .item-text{text-decoration:line-through;color:var(--muted)}.item-line{display:flex;flex-wrap:wrap;align-items:flex-start;justify-content:space-between;gap:8px 20px}.item-line>div{flex:1 1 180px;min-width:0}.review button{white-space:nowrap}.item-controls,.item-form{display:flex;gap:8px}.item-form{flex-wrap:wrap}.review-list>.item-form{padding-top:10px}.item-form input{flex:1 1 200px;min-width:0;min-height:32px;border:1px solid #68717d;border-radius:8px;background:var(--surface);color:var(--text);font:inherit;font-size:14px;padding:0 10px}.review-past>summary{color:var(--muted)}.verdict{font-size:12px;font-weight:700;line-height:1;padding:5px 8px;border:1px solid #68717d;border-radius:6px;color:#b2b9c3;white-space:nowrap}.v-approved{color:#84e6ae;background:#213c30;border-color:#31835b}.v-revise{color:#ffd27a;background:#3a2d12;border-color:#8a6a1e}.v-blocked{color:#ff8e87;background:#3b2022;border-color:#8d4147}@media(max-width:720px){#reviews{max-height:40vh}.review>summary,.review-rounds section,.review-actions{padding-left:14px;padding-right:14px}.review-state{margin-left:0;width:100%;padding-left:22px}.review button,.item-form input{min-height:40px}.item-form input{font-size:16px}.review-list{padding-left:14px;padding-right:14px}.review-list th:first-child{min-width:190px}}
 .pending[hidden]{display:none}.ask .pending{margin:0}.ask-actions .attach-btn{width:34px;height:34px;margin-right:auto;padding:0}.ask.drop-target{outline:2px dashed var(--blue);outline-offset:-4px}
 .rail{display:flex;flex-direction:column;overflow:hidden}.rail-content{min-height:0;overflow-y:auto;flex:1}#serverInfo{display:flex;justify-content:space-between;align-items:center;border-top:1px solid var(--line);margin-top:.7rem;padding:.75rem .4rem 0;color:var(--muted);font-size:.75rem}#serverInfo a{color:#adc9ef}.objective-heading{display:flex;align-items:center;justify-content:space-between;margin-bottom:.45rem}.objective-heading .rail-label{margin-bottom:0}#objectiveText{white-space:pre-wrap;overflow-wrap:anywhere}#objectiveEdit,#objectiveEditor button{background:var(--surface);color:var(--text);border:1px solid var(--line);border-radius:5px;padding:.3rem .5rem;cursor:pointer}#objectiveEditor{margin-bottom:1rem}#objectiveEditor label{display:block;font-size:.75rem}#objectiveInput{width:100%;margin:.3rem 0;padding:.5rem;resize:vertical;background:var(--surface);color:var(--text);border:1px solid var(--line);font:inherit}#objectiveError{color:#ffa6a6;font-size:.8rem}#objectiveError:empty{display:none}@media(max-width:720px){.rail{display:none}}#openPlan[hidden]{display:none}#openPlan{text-decoration:none;white-space:nowrap}#pagesDialog{padding:1.25rem;border:1px solid var(--line);border-radius:12px;background:var(--rail);color:var(--text);width:min(38rem,calc(100vw - 2rem));max-height:82dvh;overflow:auto}#pagesDialog::backdrop{background:#0009}#pagesDialog header{display:flex;align-items:center;justify-content:space-between}#pagesHeading{font-size:1.25rem;margin:0}#pagesClose,#pagesSearch{background:var(--surface);color:var(--text);border:1px solid var(--line);border-radius:5px;padding:.5rem}#pagesClose{cursor:pointer}#pagesSearch{width:100%;margin:1rem 0}#pagesList{list-style:none;padding:0;margin:0}#pagesList li{padding:.7rem 0;border-top:1px solid var(--line);overflow-wrap:anywhere}#pagesList small{display:block;color:var(--muted)}#pagesList a{color:#aac7ff}#pagesList details{margin-top:.3rem}#pagesList summary{cursor:pointer}#pagesList p{white-space:pre-wrap}
 @media(max-width:720px){.app{grid-template-rows:106px minmax(0,1fr)}.top{display:grid;grid-template-rows:auto auto;gap:2px;padding:4px 8px}.actions{max-width:calc(100vw - 16px);gap:4px;overflow-x:auto}.actions .button{flex:none;height:34px;width:auto;min-width:32px;padding:0 5px}.needs-panel{top:106px}}
@@ -1823,11 +2057,11 @@ function expired(){showBanner('Your sign-in session has expired. New messages ar
 async function jsonOf(response){if(response.type==='opaqueredirect'||response.status===401){expired();const e=new Error('Session expired — sign in again');e.expired=true;throw e}const ct=response.headers.get('content-type')||'';if(!ct.includes('json'))throw new Error('HTTP '+response.status+' from the proxy');return response.json()}
 function markUpdated(){el('updated').textContent='updated '+new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})}
 const verdictChip=m=>{const r=m.review;if(!r)return'';const v=['APPROVED','REVISE','BLOCKED'].includes(r.verdict)?r.verdict:'';return '<span class="verdict v-'+(v.toLowerCase()||'round')+'">ROUND '+(Number(r.round)||1)+(v?' · '+v:'')+'</span>'};
-function addMessage(m,animate=true){cursor=Math.max(cursor,m.id);const item=document.createElement('article');if(!animate)item.style.animation='none';if(m.kind==='system'){item.className='system';item.innerHTML=\`<span>\${esc(m.content)}</span>\`}else{const p=participantFor(m.sender);item.className='message '+m.kind;item.style.setProperty('--person',p.color||colorFor(m.sender));item.innerHTML=\`<div class="message-avatar">\${esc(m.sender.slice(0,1).toUpperCase())}</div><div><div class="message-head"><span class="message-name">\${esc(m.sender)}</span><span class="message-role">\${esc(m.kind==='human'?'Human':m.kind==='summary'?'Decision':m.kind==='ask'?'Needs you':p.role||'Agent')}</span>\${verdictChip(m)}<span class="message-time">\${timeOf(m.created_at)}</span><span class="message-num">· #\${esc(m.id)}</span></div><div class="message-text"></div>\${attHtml(m)}</div>\`;renderMessageText(item.querySelector('.message-text'),m.content)}challengeUi.decorate(m,item);el('messages').appendChild(item);el('thread').scrollTop=el('thread').scrollHeight}
+function addMessage(m,animate=true){cursor=Math.max(cursor,m.id);const item=document.createElement('article');if(!animate)item.style.animation='none';if(m.kind==='system'){item.className='system';item.innerHTML=\`<span>\${esc(m.content)}</span>\`}else{const p=participantFor(m.sender);item.className='message '+m.kind;item.style.setProperty('--person',p.color||colorFor(m.sender));item.innerHTML=\`<div class="message-avatar">\${esc(m.sender.slice(0,1).toUpperCase())}</div><div><div class="message-head"><span class="message-name">\${esc(m.sender)}</span><span class="message-role">\${esc(m.kind==='human'?'Human':m.kind==='summary'?'Decision':m.kind==='ask'?'Needs you':p.role||'Agent')}</span>\${verdictChip(m)}<span class="message-time">\${timeOf(m.created_at)}</span><span class="message-num">· #\${esc(m.id)}</span></div><div class="message-text"></div>\${attHtml(m)}</div>\`;renderMessageText(item.querySelector('.message-text'),m.content)}challengeUi.decorate(m,item);receiptUi.decorate(m,item);el('messages').appendChild(item);el('thread').scrollTop=el('thread').scrollHeight}
 function renderMode(enabled){addressedOnly=Boolean(enabled);el('mode').classList.toggle('active',addressedOnly);el('mode').setAttribute('aria-pressed',String(addressedOnly));el('message').placeholder=addressedOnly?'Mention an agent by name to request a response…':'Add to the conversation…'}
 function hydrate(){renderMode(addressedOnly);renderPeople(ROOM.participants,ROOM.messages.filter(m=>m.kind==='agent'||m.kind==='human').at(-1)?.sender);renderRemoved(ROOM.removed);ROOM.messages.forEach(m=>addMessage(m,false));renderAsks(ROOM.asks||[],false);if(asks.length)setNeeds(true);markUpdated();el('clock').textContent=new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});setInterval(()=>el('clock').textContent=new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}),30000)}
 let failures=0;
-async function poll(){let closed=false;let delay=350;try{const response=await F(\`/api/rooms/\${code}/messages?after=\${cursor}&wait=25&viewer=1\`);const data=await jsonOf(response);if(!response.ok)throw new Error(data.error||'HTTP '+response.status);failures=0;hideBanner();markUpdated();syncPages(data.current_plan);syncObjective(data);syncReviews(data);challengeUi.sync(data);el('status').textContent=data.status;const active=data.messages.filter(m=>m.kind==='agent'||m.kind==='human').at(-1)?.sender;renderMode(data.addressed_only);renderPeople(data.participants||[],active);renderRemoved(data.removed||ROOM.removed);data.messages.forEach(m=>addMessage(m));if(Array.isArray(data.asks))renderAsks(data.asks,true);closed=data.status==='closed';if(closed){el('message').disabled=true;el('send').disabled=true;el('mode').disabled=true;el('closeRoom').disabled=true;el('attach').disabled=true;renderPeople(data.participants||[],active);renderRemoved(data.removed||ROOM.removed)}}catch(error){if(error.expired)return;failures+=1;delay=Math.min(15000,1000*failures);showBanner('Connection lost ('+error.message+'). Retrying… New messages are not being received.','Reload',()=>location.reload())}if(!closed)setTimeout(poll,delay)}
+async function poll(){let closed=false;let delay=350;try{const response=await F(\`/api/rooms/\${code}/messages?after=\${cursor}&wait=25&viewer=1&receipts=\${receiptUi.rev}\`);const data=await jsonOf(response);if(!response.ok)throw new Error(data.error||'HTTP '+response.status);failures=0;hideBanner();markUpdated();syncPages(data.current_plan);syncObjective(data);syncReviews(data);challengeUi.sync(data);receiptUi.sync(data);el('status').textContent=data.status;const active=data.messages.filter(m=>m.kind==='agent'||m.kind==='human').at(-1)?.sender;renderMode(data.addressed_only);renderPeople(data.participants||[],active);renderRemoved(data.removed||ROOM.removed);data.messages.forEach(m=>addMessage(m));if(Array.isArray(data.asks))renderAsks(data.asks,true);closed=data.status==='closed';if(closed){el('message').disabled=true;el('send').disabled=true;el('mode').disabled=true;el('closeRoom').disabled=true;el('attach').disabled=true;renderPeople(data.participants||[],active);renderRemoved(data.removed||ROOM.removed)}}catch(error){if(error.expired)return;failures+=1;delay=Math.min(15000,1000*failures);showBanner('Connection lost ('+error.message+'). Retrying… New messages are not being received.','Reload',()=>location.reload())}if(!closed)setTimeout(poll,delay)}
 function toast(message){el('toast').textContent=message;el('toast').classList.add('show');setTimeout(()=>el('toast').classList.remove('show'),1800)}let pending=[];const ATT_TYPES={png:'image/png',jpg:'image/jpeg',jpeg:'image/jpeg',gif:'image/gif',webp:'image/webp',pdf:'application/pdf',txt:'text/plain',md:'text/markdown'};const ATT_ALLOWED=['image/png','image/jpeg','image/gif','image/webp','application/pdf','text/plain','text/markdown'];const ATT_MAX=10*1048576;
 function renderPending(box, attachments) {
   box.hidden = !attachments.length;
@@ -2131,7 +2365,7 @@ async function askAction(id, action, body) {
   renderAsks(asks, false);
   if (data.participants) renderPeople(data.participants, ROOM.viewer_name);
 }
-const syncObjective=(${setupObjective.toString()})(ROOM,F,jsonOf);const syncPages=(${setupPageLibrary.toString()})(code,ROOM.current_plan,F,jsonOf);const syncReviews=(${setupReviews.toString()})(code,F,jsonOf,toast);syncReviews(ROOM);const challengeUi=(${setupChallenges.toString()})(code,F,jsonOf,toast);challengeUi.sync(ROOM);hydrate();poll();</script></body></html>`;
+const syncObjective=(${setupObjective.toString()})(ROOM,F,jsonOf);const syncPages=(${setupPageLibrary.toString()})(code,ROOM.current_plan,F,jsonOf);const syncReviews=(${setupReviews.toString()})(code,F,jsonOf,toast);syncReviews(ROOM);const challengeUi=(${setupChallenges.toString()})(code,F,jsonOf,toast);challengeUi.sync(ROOM);const receiptUi=(${setupReceipts.toString()})();receiptUi.sync(ROOM);hydrate();poll();</script></body></html>`;
 }
 
 function landingPage() {
@@ -2170,6 +2404,43 @@ function startServer() {
   process.on("SIGINT", close);
 }
 
+const withStatus = (message, status) => Object.assign(new Error(message), { status });
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Post a message or ask once, even if the reply is lost. Each try carries the same client_id,
+// and the server answers a repeat with the first result. An older server would post it twice,
+// so check that this one keeps client_ids before trying again.
+async function postOnce(roomCode, kind, body) {
+  const once = { ...body, client_id: crypto.randomUUID() };
+  let problem;
+  for (let attempt = 1; attempt <= 4; attempt += 1) {
+    if (attempt > 1) {
+      await pause(attempt * 700);
+      const info = await api("GET", `/api/rooms/${roomCode}/status`, undefined, 10000).catch(() => null);
+      if (!info) continue;
+      if (!info.client_ids) break;
+    }
+    try { return await api("POST", `/api/rooms/${roomCode}/${kind}`, once); }
+    catch (error) {
+      if (error.status && error.status < 500) throw error; // refused, so it was not posted
+      problem = error;
+    }
+  }
+  throw new Error(`${problem.message}. The message may already be in the room. Check the transcript before sending it again.`);
+}
+
+const listenOnce = (roomCode, name, wait) => api("GET", `/api/rooms/${roomCode}/messages?name=${encodeURIComponent(name)}&wait=${wait}&confirm=1`, undefined, (wait + 5) * 1000);
+
+// Tell the server these messages arrived. Call it after printing them. If it fails they come
+// again on the next listen, which is better than losing them, so failure is not an error.
+async function confirmReceipt(roomCode, name, result) {
+  if (!result.confirm) return;
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    try { await api("POST", `/api/rooms/${roomCode}/messages/received`, { name, up_to: result.confirm }, 10000); return; }
+    catch (error) { if (error.status && error.status < 500) return; await pause(attempt * 300); }
+  }
+}
+
 async function api(method, endpoint, body, timeout = 35000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeout);
@@ -2195,10 +2466,10 @@ async function api(method, endpoint, body, timeout = 35000) {
       if (response.status === 401 || response.status === 403) {
         // The app itself answers 403 with a JSON reason (removed from the room, not
         // allowed to close, ...). Only a bare/HTML 401/403 means the proxy rejected the token.
-        if (value?.error) throw new Error(`${response.status}: ${value.error}`);
-        throw new Error(`${response.status} unauthorized at ${REMOTE_URL} — check AGENT_ROOM_TOKEN / proxy auth`);
+        if (value?.error) throw withStatus(`${response.status}: ${value.error}`, response.status);
+        throw withStatus(`${response.status} unauthorized at ${REMOTE_URL} — check AGENT_ROOM_TOKEN / proxy auth`, response.status);
       }
-      throw new Error(value?.error || `HTTP ${response.status} from ${REMOTE_URL}`);
+      throw withStatus(value?.error || `HTTP ${response.status} from ${REMOTE_URL}`, response.status);
     }
     return value ?? {};
   } catch (error) {
@@ -2351,9 +2622,9 @@ function readJsonFile(file) {
 }
 
 const REVIEW_USAGE = `Usage:
-  review start   <room> --name <you> --title <what> --reviewers "Sol,Fable" (--attach <file> | --commit <id>) [--rounds 3] [--message <note>]
+  review start   <room> --name <you> --title <what> --reviewers "Sol,Fable" --done <what must be true> [--done ...] (--attach <file> | --commit <id>) [--rounds 3] [--message <note>]
   review verdict <room> --name <you> --round <n> --file verdict.json [--review <id>]
-  review revise  <room> --name <you> --message <what changed and why> [--attach <file> | --commit <id>] [--review <id>]
+  review revise  <room> --name <you> --message <what changed and why> [--attach <file> | --commit <id>] [--remove "<item>: <reason>"] [--review <id>]
   review stop    <room> --name <you> [--review <id>]
   review status  <room>`;
 
@@ -2372,19 +2643,29 @@ async function reviewCommand(args) {
     body.title = required(args, "title");
     body.reviewers = [].concat(required(args, "reviewers")).flatMap((item) => String(item).split(",")).map((item) => item.trim()).filter(Boolean);
     body.rounds = args.rounds === undefined ? undefined : Number(args.rounds);
+    body.done = [].concat(args.done ?? []).filter((item) => typeof item === "string" && item.trim());
+    if (!body.done.length) throw new Error('Every review needs a checklist. Add --done "what must be true" once for each item');
   }
   if (action === "verdict") {
     body.round = Number(required(args, "round"));
     body.verdict = readJsonFile(required(args, "file"));
   }
-  if (action === "revise") required(args, "message");
+  if (action === "revise") {
+    required(args, "message");
+    body.remove = [].concat(args.remove ?? []).map((entry) => {
+      const [, item, reason] = /^\s*(\d+)\s*:\s*(.+)$/s.exec(String(entry)) || [];
+      if (!item) throw new Error('Write --remove as "<item number>: <reason>", for example --remove "3: covered by item 2"');
+      return { item: Number(item), reason };
+    });
+  }
   if (action === "start" || action === "revise") {
     body.message = value("message"); body.commit = value("commit");
     if (action === "start" && !args.attach && !body.commit) throw new Error("Attach what is being reviewed (--attach) or name the commit (--commit)");
     body.attachments = await uploadFiles(String(room).toUpperCase(), name, args.attach);
   }
   const result = await api("POST", action === "start" ? endpoint : `${endpoint}/${action}`, body);
-  console.log(reviewsText([result.review]));
+  console.log(reviewsText([result.review], { detail: action !== "verdict" }));
+  if (action === "start" && !result.review.checklist) console.log("This server is older than 0.21.0 and ignored the checklist. Tell the human it needs the update.");
   if (result.review.status === "approved" || result.review.status === "unresolved") console.log(`The result is in the human's Needs-you tray. Do not ask again. ${viewerLine(result)}`);
   else console.log("Keep listening.");
 }
@@ -2502,28 +2783,30 @@ async function main() {
   if (command === "challenge") { await challengeCommand(args); return; }
   const roomCode = String(args._[0] || "").toUpperCase();
   if (command === "create") {
-    const room = await api("POST", "/api/rooms", { title: required(args, "title"), objective: args.objective, name: args.name || "Host", user_name: args["user-name"] });
+    const room = await api("POST", "/api/rooms", { title: required(args, "title"), objective: args.objective, name: args.name || "Host", user_name: args["user-name"], confirm: true });
     console.log(room.invitation); return;
   }
   if (!roomCode) throw new Error("Room code is required");
   if (command === "invite") { console.log((await api("GET", `/api/rooms/${roomCode}`)).invitation); return; }
   if (command === "join") {
-    const room = await api("POST", `/api/rooms/${roomCode}/join`, { name: required(args, "name") });
+    const room = await api("POST", `/api/rooms/${roomCode}/join`, { name: required(args, "name"), confirm: true });
     await printSkillNotice(room);
-    console.log(`Joined ${room.code}: ${room.title}\nObjective: ${room.objective}\nStatus: ${room.status} | Response mode: ${room.addressed_only ? "only when addressed" : "normal"} | Viewer URL: ${room.viewer_url}\nHuman: ${viewerLine(room)}${openReviewsText(room)}\n\nTranscript\n\n${messagesText(room.messages)}`); return;
+    console.log(`Joined ${room.code}: ${room.title}\nObjective: ${room.objective}\nStatus: ${room.status} | Response mode: ${room.addressed_only ? "only when addressed" : "normal"} | Viewer URL: ${room.viewer_url}\nHuman: ${viewerLine(room)}${openReviewsText(room)}\n\nTranscript\n\n${messagesText(room.messages)}`);
+    await confirmReceipt(roomCode, args.name, room); return;
   }
   if (command === "send") {
     const name = required(args, "name");
     const attachments = await uploadFiles(roomCode, name, args.attach);
     const message = args.message && args.message !== true ? String(args.message) : "";
     if (!message && !attachments.length) throw new Error("--message or --attach is required");
-    const result = await api("POST", `/api/rooms/${roomCode}/messages`, { name, content: message, attachments });
+    const result = await postOnce(roomCode, "messages", { name, content: message, attachments });
     console.log(`Sent message #${result.message.id} as ${result.message.sender}.`);
     if (result.ask) console.log(`That message @-mentioned the human, so it is now ask #${result.ask.id} in their Needs-you tray. ${viewerLine(result)}`);
     if (args.wait !== undefined) {
       const wait = Math.min(300, Math.max(0, Number(args.wait || 45)));
-      const reply = await api("GET", `/api/rooms/${roomCode}/messages?name=${encodeURIComponent(args.name)}&wait=${wait}`, undefined, (wait + 5) * 1000);
+      const reply = await listenOnce(roomCode, name, wait);
       console.log(`\nRoom ${reply.room} is ${reply.status}; ${reply.active_agents} agent(s) active.\n${responseGuidance(reply)}\n${messagesText(reply.messages)}`);
+      await confirmReceipt(roomCode, name, reply);
     }
     return;
   }
@@ -2536,7 +2819,7 @@ async function main() {
     const message = args.message && args.message !== true ? String(args.message) : positional;
     if (!message) throw new Error("Usage: ask <room-code> --name <you> \"What do you need from the human?\" (or --message)");
     const attachments = await uploadFiles(roomCode, name, args.attach);
-    const result = await api("POST", `/api/rooms/${roomCode}/ask`, { name, content: message, attachments });
+    const result = await postOnce(roomCode, "ask", { name, content: message, attachments });
     if (attachments.length && result.message.attachments?.length !== attachments.length) {
       throw new Error(`Ask #${result.ask.id} was posted, but the server did not attach all files. Update the server before retrying.`);
     }
@@ -2591,8 +2874,9 @@ async function main() {
   }
   if (command === "listen") {
     const name = required(args, "name"); const wait = Math.min(300, Math.max(0, Number(args.wait || 45)));
-    const result = await api("GET", `/api/rooms/${roomCode}/messages?name=${encodeURIComponent(name)}&wait=${wait}`, undefined, (wait + 5) * 1000);
-    console.log(`Room ${result.room} is ${result.status}; ${result.active_agents} agent(s) active.\n${responseGuidance(result)}\n${messagesText(result.messages)}`); return;
+    const result = await listenOnce(roomCode, name, wait);
+    console.log(`Room ${result.room} is ${result.status}; ${result.active_agents} agent(s) active.\n${responseGuidance(result)}\n${messagesText(result.messages)}`);
+    await confirmReceipt(roomCode, name, result); return;
   }
   if (command === "status") {
     const result = await api("GET", `/api/rooms/${roomCode}/status`);

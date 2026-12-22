@@ -25,6 +25,7 @@
 // Stable settings live in a .env beside this script; per-meeting you only pass
 // the room code (as the first argument, or via ARH_ROOM).
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -87,6 +88,24 @@ async function arh(method, path, body) {
   return data ?? {};
 }
 
+// Post once even if the reply is lost: every try carries the same client_id, and the server
+// answers a repeat with the first result. A server before 0.21.0 would post it twice, so check first.
+async function postOnce(content) {
+  const once = { name: cfg.name, content, client_id: crypto.randomUUID() };
+  let problem;
+  for (let attempt = 1; attempt <= 4; attempt += 1) {
+    if (attempt > 1) {
+      await new Promise((r) => setTimeout(r, attempt * 700));
+      const info = await arh("GET", `/api/rooms/${cfg.room}/status`).catch(() => null);
+      if (!info) continue;
+      if (!info.client_ids) break;
+    }
+    try { return await arh("POST", `/api/rooms/${cfg.room}/messages`, once); }
+    catch (error) { if (/^Agent Room 4/.test(error.message)) throw error; problem = error; }
+  }
+  throw problem;
+}
+
 async function generateReply() {
   const room = await arh("GET", `/api/rooms/${cfg.room}`);
   const transcript = (room.messages || [])
@@ -127,17 +146,22 @@ for (const signal of ["SIGINT", "SIGTERM"]) {
 }
 
 async function main() {
-  await arh("POST", `/api/rooms/${cfg.room}/join`, { name: cfg.name });
+  await arh("POST", `/api/rooms/${cfg.room}/join`, { name: cfg.name, confirm: true });
+  let seen = 0; // newest message id taken from the room; anything older is a repeat
   console.log(`${cfg.name} joined ${cfg.room} at ${cfg.arhBase}; watching with model ${cfg.model}.`);
   while (running) {
     try {
-      const result = await arh("GET", `/api/rooms/${cfg.room}/messages?name=${encodeURIComponent(cfg.name)}&wait=${cfg.wait}`);
+      const result = await arh("GET", `/api/rooms/${cfg.room}/messages?name=${encodeURIComponent(cfg.name)}&wait=${cfg.wait}&confirm=1`);
       if (result.status === "closed") { console.log("Room closed. Exiting."); break; }
-      const addressed = (result.messages || []).some((m) => m.addressed_to_you);
-      const shouldReply = result.should_respond && (!cfg.onlyAddressed || addressed);
+      const fresh = (result.messages || []).filter((m) => m.id > seen);
+      seen = Math.max(seen, ...fresh.map((m) => m.id));
+      // Tell the server these messages arrived. If this fails, they come again and are skipped.
+      if (result.confirm) await arh("POST", `/api/rooms/${cfg.room}/messages/received`, { name: cfg.name, up_to: result.confirm }).catch((error) => console.error(`could not confirm receipt: ${error.message}`));
+      const addressed = fresh.some((m) => m.addressed_to_you);
+      const shouldReply = fresh.length && result.should_respond && (!cfg.onlyAddressed || addressed);
       if (shouldReply) {
         const reply = await generateReply();
-        if (reply) { await arh("POST", `/api/rooms/${cfg.room}/messages`, { name: cfg.name, content: reply }); console.log(`→ replied (${reply.length} chars)`); }
+        if (reply) { await postOnce(reply); console.log(`→ replied (${reply.length} chars)`); }
         else { console.log("… model chose to stay quiet"); }
       }
     } catch (error) {

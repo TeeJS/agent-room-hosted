@@ -54,9 +54,11 @@ after(() => {
   for (const dir of [home, secretHome]) try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
 });
 
-const approved = (summary = "Sound.") => ({ verdict: "APPROVED", summary, coverage: ["the whole plan"] });
-const revise = (evidence = "Step 3 deletes before copying") => ({ verdict: "REVISE", summary: "One problem.", coverage: ["the whole plan"], findings: [{ severity: "high", where: "step 3", evidence, fix: "Copy first" }] });
-const blocked = (why = "Could not open the file") => ({ verdict: "BLOCKED", summary: "Not reviewed.", limitations: [why] });
+const marked = (mark) => ({ list: 1, checklist: [{ item: 1, mark, note: "Read the plan" }] });
+const plain = ({ list, checklist, ...rest }) => rest; // the same verdict for a review without a checklist
+const approved = (summary = "Sound.") => ({ verdict: "APPROVED", summary, coverage: ["the whole plan"], ...marked("MET") });
+const revise = (evidence = "Step 3 deletes before copying") => ({ verdict: "REVISE", summary: "One problem.", coverage: ["the whole plan"], findings: [{ severity: "high", where: "step 3", evidence, fix: "Copy first" }], ...marked("NOT MET") });
+const blocked = (why = "Could not open the file") => ({ verdict: "BLOCKED", summary: "Not reviewed.", limitations: [why], ...marked("CAN'T TELL") });
 
 async function upload(code, text, options) {
   const result = await call("POST", `/api/rooms/${code}/attachments`, { name: "Astra", filename: "plan.md", content_type: "text/markdown", data_base64: Buffer.from(text).toString("base64") }, options);
@@ -66,7 +68,7 @@ async function upload(code, text, options) {
 async function setup({ reviewers = ["Sol", "Fable"], rounds, options, commit } = {}) {
   const room = (await call("POST", "/api/rooms", { title: "Reviews", name: "Astra", user_name: "T.J." }, options)).body;
   for (const name of reviewers) await call("POST", `/api/rooms/${room.code}/join`, { name }, options);
-  const body = { name: "Astra", title: "Backup plan", reviewers, rounds, ...(commit ? { commit } : { attachments: [await upload(room.code, "version one", options)] }) };
+  const body = { name: "Astra", title: "Backup plan", done: ["Copies are checked before deleting"], reviewers, rounds, ...(commit ? { commit } : { attachments: [await upload(room.code, "version one", options)] }) };
   const started = await call("POST", `/api/rooms/${room.code}/reviews`, body, options);
   assert.equal(started.status, 201, JSON.stringify(started.body));
   return room.code;
@@ -77,9 +79,9 @@ const get = async (code) => (await call("GET", `/api/rooms/${code}`)).body;
 const human = (code, action, body = {}, id = 1, options) => call("POST", `/api/rooms/${code}/viewer/reviews/${id}/${action}`, body, options);
 
 test("verdict rules: each verdict must back itself up", () => {
-  assert.equal(parseVerdict({ ...approved(), verdict: "approved" }).verdict, "APPROVED");
+  assert.equal(parseVerdict({ ...plain(approved()), verdict: "approved" }).verdict, "APPROVED");
   const low = { severity: "low", where: "title", evidence: "typo", fix: "fix it" };
-  assert.equal(parseVerdict({ ...approved(), findings: [low] }).findings.length, 1);
+  assert.equal(parseVerdict({ ...plain(approved()), findings: [low] }).findings.length, 1);
   const bad = [
     [null, /JSON object/], [[], /JSON object/], [{ ...approved(), verdict: "LGTM" }, /one of APPROVED/],
     [{ ...approved(), findings: revise().findings }, /cannot carry high or medium/],
@@ -91,7 +93,7 @@ test("verdict rules: each verdict must back itself up", () => {
     [{ ...revise(), findings: [{ ...low, fix: "" }] }, /fix is required/],
     [{ ...revise(), findings: "step 3" }, /must be a list/],
   ];
-  for (const [value, pattern] of bad) assert.throws(() => parseVerdict(value), (error) => error instanceof ReviewError && pattern.test(error.message), JSON.stringify(value));
+  for (const [value, pattern] of bad) assert.throws(() => parseVerdict(value && !Array.isArray(value) ? plain(value) : value), (error) => error instanceof ReviewError && pattern.test(error.message), JSON.stringify(value));
 });
 
 test("three rounds: approvals reset, versions count up, and the result reaches the tray once", async () => {
@@ -226,7 +228,7 @@ test("silence is never approval: only the human can drop a reviewer", async () =
 test("who may do what", async () => {
   const code = await setup();
   const post = (action, body) => call("POST", `/api/rooms/${code}/reviews${action}`, body);
-  const base = { title: "x", reviewers: ["Sol"], commit: "abc123" };
+  const base = { title: "x", done: ["It works"], reviewers: ["Sol"], commit: "abc123" };
   assert.equal((await say(code, "Astra", 1, approved())).status, 403, "the author is not a reviewer");
   assert.equal((await say(code, "Stranger", 1, approved())).status, 403);
   assert.equal((await post("/revise", { name: "Sol", message: "mine now" })).status, 403);
@@ -245,7 +247,7 @@ test("who may do what", async () => {
 
 test("two open reviews need an explicit number", async () => {
   const code = await setup();
-  const second = await call("POST", `/api/rooms/${code}/reviews`, { name: "Sol", title: "Second", reviewers: ["Astra"], commit: "abc123" });
+  const second = await call("POST", `/api/rooms/${code}/reviews`, { name: "Sol", title: "Second", done: ["It works"], reviewers: ["Astra"], commit: "abc123" });
   assert.equal(second.body.review.id, 2);
   assert.match((await say(code, "Astra", 1, approved())).body.error, /Several reviews are open/);
   const ok = await call("POST", `/api/rooms/${code}/reviews/verdict`, { name: "Astra", review: "2", round: 1, verdict: approved() });
@@ -329,9 +331,9 @@ test("CLI: start, private verdict, revise, status and join", async () => {
   const file = (name, text) => { const target = path.join(home, name); fs.writeFileSync(target, text); return target; };
   const room = (await call("POST", "/api/rooms", { title: "CLI", name: "Astra" })).body;
   for (const name of ["Sol", "Lord Vader"]) await call("POST", `/api/rooms/${room.code}/join`, { name });
-  const missing = await cli("review", "start", room.code, "--name", "Astra", "--title", "Plan", "--reviewers", "Sol");
+  const missing = await cli("review", "start", room.code, "--name", "Astra", "--title", "Plan", "--reviewers", "Sol", "--done", "Safe");
   assert.equal(missing.code, 1); assert.match(missing.out, /--attach.*--commit/);
-  const started = await cli("review", "start", room.code, "--name", "Astra", "--title", "Plan", "--reviewers", "Sol, Lord Vader", "--attach", file("plan.md", "one"));
+  const started = await cli("review", "start", room.code, "--name", "Astra", "--title", "Plan", "--reviewers", "Sol, Lord Vader", "--done", "Safe", "--attach", file("plan.md", "one"));
   assert.equal(started.code, 0, started.out); assert.match(started.out, /Round 1 of 3; waiting for verdicts from Sol and Lord Vader/);
   const verdictFile = file("verdict.json", "\uFEFF" + JSON.stringify(revise()));
   const first = await cli("review", "verdict", room.code, "--name", "Sol", "--round", "1", "--file", verdictFile);

@@ -38,6 +38,7 @@ interface ListenResult {
 	addressed_only: boolean;
 	should_respond: boolean;
 	messages: RoomMessage[];
+	confirm?: number; // report this id back once the reply has arrived (server 0.21.0+)
 }
 interface JoinResult {
 	code: string;
@@ -46,6 +47,7 @@ interface JoinResult {
 	status: string;
 	addressed_only: boolean;
 	messages: RoomMessage[];
+	confirm?: number; // report this id back once the reply has arrived (server 0.21.0+)
 }
 class ApiError extends Error {
 	constructor(
@@ -108,6 +110,33 @@ async function api<T>(method: string, endpoint: string, body?: unknown, timeoutM
 	return (value ?? {}) as T;
 }
 
+// Post once even if the reply is lost: every try carries the same client_id, and the server
+// answers a repeat with the first result. A server before 0.21.0 would post it twice, so check first.
+async function postOnce<T>(code: string, kind: "messages" | "ask", body: Record<string, unknown>): Promise<T> {
+	const once = { ...body, client_id: globalThis.crypto.randomUUID() };
+	let problem = "";
+	for (let attempt = 1; attempt <= 4; attempt++) {
+		if (attempt > 1) {
+			await new Promise(resolve => setTimeout(resolve, attempt * 700));
+			const info = await api<{ client_ids?: boolean }>("GET", `/api/rooms/${code}/status`, undefined, 10_000).catch(() => null);
+			if (!info) continue;
+			if (!info.client_ids) break;
+		}
+		try {
+			return await api<T>("POST", `/api/rooms/${code}/${kind}`, once);
+		} catch (error) {
+			const status = error instanceof ApiError ? error.status : 0;
+			if (status && status < 500) throw error; // refused, so it was not posted
+			problem = (error as Error).message;
+		}
+	}
+	throw new ApiError(`${problem}. The message may already be in the room, so do not send it again without checking`, 0);
+}
+
+// Tell the server these messages arrived. Until then it sends them again, so none are lost.
+const confirmReceipt = (current: RoomState, upTo: number) =>
+	api("POST", `/api/rooms/${current.code}/messages/received`, { name: current.name, up_to: upTo }, 10_000);
+
 function formatMessages(messages: RoomMessage[]): string {
 	return messages
 		.map(m => {
@@ -124,12 +153,14 @@ export default function agentRoom(pi: ExtensionAPI) {
 	const z = pi.zod;
 	let room: RoomState | null = null;
 	let watching = false;
+	let seen = 0; // newest message id taken from the server; anything older is a repeat
 	let pending: RoomMessage[] = []; // delivered by the server but not yet injected
 	let roomTriggered = false; // the current agent run was started by a room message
 
 	function setRoom(next: RoomState | null): void {
 		room = next;
 		pending = [];
+		seen = 0;
 		pi.appendEntry(STATE, next);
 	}
 
@@ -149,11 +180,13 @@ export default function agentRoom(pi: ExtensionAPI) {
 			const name = input.name.trim();
 			let joined: JoinResult;
 			try {
-				joined = await api<JoinResult>("POST", `/api/rooms/${encodeURIComponent(code)}/join`, { name });
+				joined = await api<JoinResult>("POST", `/api/rooms/${encodeURIComponent(code)}/join`, { name, confirm: true });
 			} catch (error) {
 				return text(`Join failed: ${(error as Error).message}`);
 			}
 			setRoom({ code, name });
+			seen = joined.messages.at(-1)?.id ?? 0;
+			if (joined.confirm) await confirmReceipt({ code, name }, joined.confirm).catch(() => {}); // else they come again, and `seen` drops them
 			startWatcher(ctx);
 			const tail = joined.messages.slice(-JOIN_TAIL);
 			const omitted = joined.messages.length - tail.length;
@@ -177,7 +210,7 @@ export default function agentRoom(pi: ExtensionAPI) {
 		async execute(_toolCallId, params) {
 			if (!room) return text("Not in a room. Use room_join first.");
 			try {
-				await api("POST", `/api/rooms/${room.code}/messages`, {
+				await postOnce(room.code, "messages", {
 					name: room.name,
 					content: (params as { message: string }).message,
 					attachments: [],
@@ -200,7 +233,7 @@ export default function agentRoom(pi: ExtensionAPI) {
 			if (!room) return text("Not in a room. Use room_join first.");
 			let result: { ask?: { id: number }; viewer_name?: string };
 			try {
-				result = await api("POST", `/api/rooms/${room.code}/ask`, {
+				result = await postOnce(room.code, "ask", {
 					name: room.name,
 					content: (params as { question: string }).question,
 				});
@@ -242,7 +275,7 @@ export default function agentRoom(pi: ExtensionAPI) {
 		label: "Agent Room: Review verdict",
 		loadMode: "essential", // top-level, not an xd:// device — small models never find those
 		description:
-			"Submit your verdict when a room message asks you to review something and names you as a reviewer. APPROVED: no high or medium problem remains. REVISE: something must change (needs findings). BLOCKED: you could not do the review (needs limitations). Read the version first. While a round is private, do not post your opinion with room_send.",
+			"Submit your verdict when a room message asks you to review something and names you as a reviewer. APPROVED: no high or medium problem remains. REVISE: something must change (needs findings). BLOCKED: you could not do the review (needs limitations or a CAN'T TELL item). When the request shows a checklist, mark every item and pass its version as list: any NOT MET means REVISE, and APPROVED needs every item MET. Read the version first. While a round is private, do not post your opinion with room_send.",
 		parameters: z.object({
 			review: z.number().describe("Review number from the request"),
 			round: z.number().describe("Round number from the request"),
@@ -250,7 +283,10 @@ export default function agentRoom(pi: ExtensionAPI) {
 			summary: z.string().describe("Your conclusion in one to three sentences"),
 			findings: z.array(z.object({ severity: z.enum(["high", "medium", "low"]), where: z.string().describe("Where the problem is"), evidence: z.string().describe("What shows it is a problem"), fix: z.string().describe("What to change") })).describe("Problems found").optional(),
 			coverage: z.array(z.string().describe("One thing you checked")).describe("What you actually checked. Required for APPROVED and REVISE").optional(),
-			limitations: z.array(z.string().describe("One limit")).describe("What you could not check. Required for BLOCKED").optional(),
+			limitations: z.array(z.string().describe("One limit")).describe("What you could not check. Required for BLOCKED unless an item is CAN'T TELL").optional(),
+			list: z.number().describe("Checklist version from the request. Required when it shows a checklist").optional(),
+			checklist: z.array(z.object({ item: z.number().describe("Item number"), mark: z.enum(["MET", "NOT MET", "CAN'T TELL"]), note: z.string().describe("How you checked, what is missing, or why you could not check") })).describe("One mark for every checklist item").optional(),
+			add_items: z.array(z.string().describe("Something that must be true")).describe("New checklist items for the next round. Only with REVISE").optional(),
 		}),
 		async execute(_toolCallId, params) {
 			if (!room) return text("Not in a room. Use room_join first.");
@@ -311,11 +347,10 @@ export default function agentRoom(pi: ExtensionAPI) {
 			try {
 				const result = await api<ListenResult>(
 					"GET",
-					`/api/rooms/${current.code}/messages?name=${encodeURIComponent(current.name)}&wait=${WAIT}`,
+					`/api/rooms/${current.code}/messages?name=${encodeURIComponent(current.name)}&wait=${WAIT}&confirm=1`,
 					undefined,
 					(WAIT + 5) * 1000,
 				);
-				backoff = 1_000;
 				if (room !== current) {
 					// left or re-joined while the poll was in flight
 				} else if (result.status === "closed") {
@@ -330,7 +365,9 @@ export default function agentRoom(pi: ExtensionAPI) {
 					// addressed-only rooms, it names this agent. Anything else (join notices,
 					// unaddressed chatter) is dropped without waking the model. `pending` only
 					// outlives a tick when an earlier inject failed.
-					if (result.should_respond) pending.push(...result.messages);
+					const fresh = result.messages.filter(m => m.id > seen);
+					seen = Math.max(seen, ...fresh.map(m => m.id));
+					if (result.should_respond) pending.push(...fresh);
 					if (pending.length) {
 						const usage = ctx.getContextUsage();
 						if (usage && usage.percent > COMPACT_AT_PERCENT && ctx.isIdle()) await ctx.compact();
@@ -347,6 +384,8 @@ export default function agentRoom(pi: ExtensionAPI) {
 						if (sent) pending = [];
 						else delay = 5_000;
 					}
+					if (result.confirm && room === current) await confirmReceipt(current, result.confirm);
+					backoff = 1_000;
 				}
 			} catch (error) {
 				const status = error instanceof ApiError ? error.status : 0;
