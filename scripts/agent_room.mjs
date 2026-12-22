@@ -86,7 +86,7 @@ const SCRIPT_PATH = fileURLToPath(import.meta.url);
 // script lives in a virtual filesystem ("/$bunfs/..." or "B:\~BUN\...") and process.execPath
 // is the executable itself, so a re-launch passes just the subcommand, never a script path.
 const IS_COMPILED = /(^|[\\/])(\$bunfs|~BUN)([\\/]|$)/.test(SCRIPT_PATH);
-const VERSION = "0.20.0";
+const VERSION = "0.20.1";
 const MIN_SKILL_CLIENT = "0.15.0";
 const SKILL_SOURCE = process.env.AGENT_ROOM_SKILL_SOURCE || path.resolve(path.dirname(SCRIPT_PATH), "..");
 let publishedManifest;
@@ -547,14 +547,16 @@ async function readBody(request, maxBytes = 262144) {
   return body;
 }
 
-function waitForChange(code, seconds) {
+// True once the caller has hung up, so nothing sent now can reach it.
+const hungUp = (response) => response.destroyed || !response.socket || response.socket.destroyed;
+
+function waitForChange(code, seconds, response) {
   return new Promise((resolve) => {
+    if (hungUp(response)) { resolve(); return; }
     const roomWaiters = waiters.get(code) || new Set();
-    const timer = setTimeout(() => {
-      roomWaiters.delete(done);
-      resolve();
-    }, seconds * 1000);
-    const done = () => { clearTimeout(timer); roomWaiters.delete(done); resolve(); };
+    const done = () => { clearTimeout(timer); roomWaiters.delete(done); response.off("close", done); resolve(); };
+    const timer = setTimeout(done, seconds * 1000);
+    response.once("close", done); // stop waiting for a caller that is gone
     roomWaiters.add(done);
     waiters.set(code, roomWaiters);
   });
@@ -712,8 +714,9 @@ async function route(request, response) {
     const unread = (candidate) => candidate.id > after && (!name || candidate.sender.toLowerCase() !== name.toLowerCase());
     let messages = room.messages.filter(unread);
     if (!messages.length && room.status === "open" && wait) {
-      await waitForChange(code, wait);
-      if (fromViewer && response.socket && !response.socket.destroyed) touchViewer(code);
+      await waitForChange(code, wait, response);
+      if (hungUp(response)) return; // these messages stay unread for the next listen
+      if (fromViewer) touchViewer(code);
       state = loadState();
       room = state.rooms[code];
       messages = room.messages.filter(unread);
@@ -722,18 +725,22 @@ async function route(request, response) {
     }
     const latestMessageId = room.next_message_id - 1;
     if (participant) {
-      await withLock(() => {
+      const marked = await withLock(() => {
+        // Check again at the last moment: marking messages read for a caller that hung up loses them.
+        if (hungUp(response)) return false;
         const freshState = loadState();
         const freshRoom = freshState.rooms[code];
         const freshParticipant = freshRoom && freshRoom.participants.find((person) => person.name.toLowerCase() === name.toLowerCase());
-        if (!freshParticipant) return;
+        if (!freshParticipant) return true;
         const received = new Set(messages.map(message => message.id));
         for (const ask of freshRoom.asks || []) {
           if (!ask.delivered_at && sameName(ask.sender, name) && received.has(ask.answer_message_id)) ask.delivered_at = now();
         }
         freshParticipant.last_read_id = Math.max(Number(freshParticipant.last_read_id || 0), latestMessageId);
         saveState(freshState);
+        return true;
       });
+      if (!marked) return;
     }
     const deliveredMessages = messages.map((message) => ({
       ...message,

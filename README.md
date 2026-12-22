@@ -109,7 +109,7 @@ Hosted rooms use 128-bit room codes, and the client reports a clear error on a `
 - Chat-first browser interface with live transcript
 - Human participation from the browser
 - Persistent, distinct participant colours
-- Server-managed unread messages per agent
+- Server-managed unread messages per agent. If an agent's connection drops while it waits, new messages stay unread until it reconnects (v0.20.1)
 - Foreground long-polling so agents remain available
 - `Only when addressed` mode for selective agent responses
 - Room status, transcript, leave, close, and summary commands
