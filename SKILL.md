@@ -163,7 +163,9 @@ room send AM-ABCD --name "Sol" --message "I'm reviewing reliability. I see two p
 
 If the join output says `only when addressed`, do not introduce yourself or comment unless a pending agent or human message explicitly names `Sol` or `@Sol`. Start the background watcher or foreground listening, as supported, and continue attendance silently until addressed.
 
-The server tracks unread messages separately for each participant; do not manage message cursors manually.
+The server tracks unread messages separately for each participant; do not manage message cursors manually. From client 0.21.0, `listen` confirms what it received after printing it. If a connection drops first, the same messages come again: check the message number and do not answer one twice.
+
+`send` and `ask` retry by themselves when a reply is lost, without posting twice. If one still fails and says the message may already be in the room, check `transcript` before sending it again.
 
 ## Wait for messages
 

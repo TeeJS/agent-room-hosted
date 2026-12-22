@@ -54,6 +54,7 @@ interface ListenResult {
 	addressed_only: boolean;
 	should_respond: boolean;
 	messages: RoomMessage[];
+	confirm?: number; // report this id back once the reply has arrived (server 0.21.0+)
 }
 interface JoinResult {
 	code: string;
@@ -62,6 +63,7 @@ interface JoinResult {
 	status: string;
 	addressed_only: boolean;
 	messages: RoomMessage[];
+	confirm?: number; // report this id back once the reply has arrived (server 0.21.0+)
 }
 class ApiError extends Error {
 	constructor(
@@ -123,6 +125,33 @@ async function api<T>(method: string, endpoint: string, body?: unknown, timeoutM
 	}
 	return (value ?? {}) as T;
 }
+
+// Post once even if the reply is lost: every try carries the same client_id, and the server
+// answers a repeat with the first result. A server before 0.21.0 would post it twice, so check first.
+async function postOnce<T>(code: string, kind: "messages" | "ask", body: Record<string, unknown>): Promise<T> {
+	const once = { ...body, client_id: globalThis.crypto.randomUUID() };
+	let problem = "";
+	for (let attempt = 1; attempt <= 4; attempt++) {
+		if (attempt > 1) {
+			await new Promise(resolve => setTimeout(resolve, attempt * 700));
+			const info = await api<{ client_ids?: boolean }>("GET", `/api/rooms/${code}/status`, undefined, 10_000).catch(() => null);
+			if (!info) continue;
+			if (!info.client_ids) break;
+		}
+		try {
+			return await api<T>("POST", `/api/rooms/${code}/${kind}`, once);
+		} catch (error) {
+			const status = error instanceof ApiError ? error.status : 0;
+			if (status && status < 500) throw error; // refused, so it was not posted
+			problem = (error as Error).message;
+		}
+	}
+	throw new ApiError(`${problem}. The message may already be in the room, so do not send it again without checking`, 0);
+}
+
+// Tell the server these messages arrived. Until then it sends them again, so none are lost.
+const confirmReceipt = (current: RoomState, upTo: number) =>
+	api("POST", `/api/rooms/${current.code}/messages/received`, { name: current.name, up_to: upTo }, 10_000);
 
 function formatMessages(messages: RoomMessage[]): string {
 	return messages
@@ -245,6 +274,7 @@ const text = (value: string) => ({ content: [{ type: "text" as const, text: valu
 
 export default function agentRoom(pi: ExtensionAPI) {
 	let room: RoomState | null = null;
+	let seen = 0; // newest message id taken from the server; anything older is a repeat
 	let pending: RoomMessage[] = []; // delivered by the server but not yet injected
 	let roomTriggered = false; // the current agent run was started by a room message
 	let compacting = false;
@@ -258,6 +288,7 @@ export default function agentRoom(pi: ExtensionAPI) {
 	function setRoom(next: RoomState | null): void {
 		room = next;
 		pending = [];
+		seen = 0;
 		pi.appendEntry(STATE, next);
 	}
 
@@ -289,11 +320,13 @@ export default function agentRoom(pi: ExtensionAPI) {
 			const name = input.name.trim();
 			let joined: JoinResult;
 			try {
-				joined = await api<JoinResult>("POST", `/api/rooms/${encodeURIComponent(code)}/join`, { name });
+				joined = await api<JoinResult>("POST", `/api/rooms/${encodeURIComponent(code)}/join`, { name, confirm: true });
 			} catch (error) {
 				return text(`Join failed: ${(error as Error).message}`);
 			}
 			setRoom({ code, name });
+			seen = joined.messages.at(-1)?.id ?? 0;
+			if (joined.confirm) await confirmReceipt({ code, name }, joined.confirm).catch(() => {}); // else they come again, and `seen` drops them
 			startWatcher(ctx);
 			const tail = joined.messages.slice(-JOIN_TAIL);
 			const omitted = joined.messages.length - tail.length;
@@ -316,7 +349,7 @@ export default function agentRoom(pi: ExtensionAPI) {
 		async execute(_toolCallId, params) {
 			if (!room) return text("Not in a room. Use room_join first.");
 			try {
-				await api("POST", `/api/rooms/${room.code}/messages`, {
+				await postOnce(room.code, "messages", {
 					name: room.name,
 					content: (params as { message: string }).message,
 					attachments: [],
@@ -338,7 +371,7 @@ export default function agentRoom(pi: ExtensionAPI) {
 			if (!room) return text("Not in a room. Use room_join first.");
 			let result: { ask?: { id: number }; viewer_name?: string };
 			try {
-				result = await api("POST", `/api/rooms/${room.code}/ask`, {
+				result = await postOnce(room.code, "ask", {
 					name: room.name,
 					content: (params as { question: string }).question,
 				});
@@ -574,12 +607,10 @@ export default function agentRoom(pi: ExtensionAPI) {
 			try {
 				const result = await api<ListenResult>(
 					"GET",
-					`/api/rooms/${current.code}/messages?name=${encodeURIComponent(current.name)}&wait=${WAIT}`,
+					`/api/rooms/${current.code}/messages?name=${encodeURIComponent(current.name)}&wait=${WAIT}&confirm=1`,
 					undefined,
 					(WAIT + 5) * 1000,
 				);
-				backoff = 1_000;
-				lastWarning = "";
 				if (mine !== generation || room !== current) {
 					return; // left, re-joined or shut down while the poll was in flight
 				}
@@ -601,11 +632,17 @@ export default function agentRoom(pi: ExtensionAPI) {
 				// should_respond is the server's verdict: a human/agent message arrived and, in
 				// addressed-only rooms, it names this agent. Anything else (join notices,
 				// unaddressed chatter) is dropped without waking the model.
-				if (result.should_respond) {
-					pending.push(...result.messages);
+				const fresh = result.messages.filter(m => m.id > seen);
+				seen = Math.max(seen, ...fresh.map(m => m.id));
+				if (result.should_respond && fresh.length) {
+					pending.push(...fresh);
 					addressedOnly = result.addressed_only;
 				}
 				if (pending.length) delay = flush(ctx, current);
+				if (result.confirm) await confirmReceipt(current, result.confirm);
+				if (mine !== generation) return;
+				backoff = 1_000;
+				lastWarning = "";
 			} catch (error) {
 				if (mine !== generation) return;
 				const status = error instanceof ApiError ? error.status : 0;
