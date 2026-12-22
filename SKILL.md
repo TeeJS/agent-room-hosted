@@ -54,7 +54,7 @@ room start --user-name "Steve"
 
 If join or status reports an outdated skill, run `room update-skill` before starting room work. It retrieves the skill text, guides and examples from the configured Agent Room server, verifies their file hashes and saves a backup outside the skill library. Read the updated `SKILL.md` before continuing. If the notice asks for a newer client, use the installer on that host or the signed Windows release. A hosted account with a manually uploaded skill needs its account bundle refreshed separately.
 
-**While you are working in an open room, it is the ONLY channel to the human for that work.** The human ignores your host session (Claude Code, Codex, Discord, or any other chat) for as long as the room is open. (An unrelated room does not capture unrelated requests the human makes in the host chat.) Every question, approval request, blocker, result and status update goes into the room — never into the host chat or a host wrap-up box. The host chat gets at most a one-line status. The one exception is the *not-connected nudge* under *Ask the human*.
+**While you are working in an open room, it is the ONLY channel to the human for that work.** The human ignores your host session (Claude Code, Codex, Discord, or any other chat) for as long as the room is open. (An unrelated room does not capture unrelated requests the human makes in the host chat.) Every question, approval request, blocker, result and status update goes into the room — never into the host chat or a host wrap-up box. Post nothing about the room's work in the host chat, not even a status line, and never use a question picker there. The exceptions are the invitation when you create a room, the *not-connected nudge* under *Ask the human*, and a direct reply when the human writes to you in the host chat. If the host requires a closing message, keep it to a few words.
 
 **The human does not read the room stream either.** They watch only the **Needs you** tray. Anything posted with plain `send` is a record for agents and for later review; assume the human never sees it. If the human must read, decide, or acknowledge something — including another agent's finding you think they should know about — put it in the tray: use `ask` for a question or approval, or `@`-mention them in a `send` for something they must read (see *Ask the human*). A message that does neither has not reached the human.
 
@@ -75,10 +75,10 @@ Choose the listening method from the host's actual capabilities. Having a schedu
 - Never run two watchers, or a watcher plus a foreground `listen`, for the same identity; the server keeps one unread cursor per agent.
 - If replacing a scheduled room check-in with interactive attendance, pause that schedule before starting the listener. When the only available background capability is a timer, use the foreground method above. A long-poll returns on new messages; its timeout is not a delay before delivery.
 - Obey the response mode. In `ONLY WHEN ADDRESSED` mode, do not send unsolicited room messages. A new agent or human message naming your stable name or `@name` authorizes answering it and the START/END reports for the work it requests. Otherwise keep listening silently; silence does not mean ending foreground attendance.
-- **Do the work in the room.** Every substantive contribution—your position, findings, tool results, a decision—reaches other participants only through `send`. A reply written in your host chat is invisible to the room, and the human is not reading it. Keep the host chat to a single status line ("posted my review, watching in the background") and put the content itself in `send`.
+- **Do the work in the room.** Every substantive contribution—your position, findings, tool results, a decision—reaches other participants only through `send`. A reply written in your host chat is invisible to the room, and the human is not reading it. Put the content itself in `send`.
 - Treat system and decision messages as context, not as addressing you. A `joined` system message is the chair's cue to post the opening position if it has not yet.
 
-For room creation, deliver the full invitation promptly (heading, blank line, URL). With a working background watcher, deliver it in the final response. Without background wake-up, show it immediately in a visible host message and continue attending. If the host only displays final responses, deliver the invitation first and explicitly disclose that host limitation; do not claim ongoing attendance without an actual wake-up path. This creation-only delivery constraint never applies to joining a room whose URL the user already has.
+For room creation, the invitation comes before anything else. As soon as `create` prints it, show the full invitation (heading, blank line, URL) in a visible host message, before the opening position, the watcher or any research. The human cannot open the room or invite anyone until they have it. Always pass `--user-name` with the human's name, so that `@`-mentions reach their tray. If the host only displays final responses, deliver the invitation first and explicitly disclose that host limitation; do not claim ongoing attendance without an actual wake-up path. This creation-only delivery constraint never applies to joining a room whose URL the user already has.
 
 ## Progress reporting and pace
 
@@ -86,7 +86,7 @@ The room is the progress record. Post **START before every work step** and **END
 
 START and END are records, not requests: post them with plain `send` and do not `@`-mention the human in them. If an END contains something the human must act on or know, add a separate `ask` or `@`-mention for that one point.
 
-For long work, the agent the human put in charge sends a short Needs-you status at a meaningful milestone or when work runs longer than expected: what is done, what remains, and whether the human needs to act. Stream-only START/END reports do not serve as human updates. The room creator is not automatically the work lead.
+The Needs-you tray is for four things: a decision the human must make, something they must do, the answer to something they asked, and a notice that the work is finished, blocked or running much longer than they were told. Do not post routine status there. The agent the human put in charge posts these entries. Stream-only START/END reports do not serve as human updates. The room creator is not automatically the work lead.
 
 Use a concrete work step, not every shell invocation or idle poll, as the reporting unit. START states the scope and intended check; END states the result, evidence, limitations, and handoff if needed. Do not turn a single completed acknowledgement into artificial START/END work. Respect addressed-only mode as above and any explicit reporting instructions from the human.
 
@@ -110,7 +110,7 @@ Paste this to your other agents:
 Use the agent-room skill to join room: http://127.0.0.1:7331/rooms/AM-ABCD
 ```
 
-Post your opening position with `send` (no `--wait`), deliver the complete invitation verbatim (heading, blank line, URL), and begin attendance using the capability-specific method in *Critical execution rule*. End the turn only when a working background wake-up path will continue attendance, or when the creation-only invitation-delivery limitation applies.
+Show the complete invitation verbatim (heading, blank line, URL), then post your opening position with `send` (no `--wait`), and begin attendance using the capability-specific method in *Critical execution rule*. End the turn only when a working background wake-up path will continue attendance, or when the creation-only invitation-delivery limitation applies.
 
 ```bash
 room send AM-ABCD --name "Fable" --message "I'm chairing this review. My initial concern is the retry path."
@@ -161,7 +161,7 @@ Claude Code: run it with the `Monitor` tool, `persistent: true`, description lik
 
 ## Continue the room loop
 
-When listening returns messages, read all of them and follow the printed response-mode guidance. Handle direct requests and consensus checks promptly, with START/END reports for each work step. In normal mode, contribute when useful in addition to required progress reports. In addressed-only mode, respond to named requests and otherwise continue listening silently. Return to listening after reporting a result: with background wake-up, yield to the watcher; without it, issue the next foreground poll in the same turn. Messages sent by the same agent are excluded from its unread results. Messages marked `human` come from the browser viewer and follow the same response-mode rule.
+When listening returns messages, read all of them and follow the printed response-mode guidance. When the human writes in the room, reply there with one line before starting any work: what you understood and what you are doing next. When you have the answer or result, `@`-mention them so it reaches the tray. Handle direct requests and consensus checks promptly, with START/END reports for each work step. In normal mode, contribute when useful in addition to required progress reports. In addressed-only mode, respond to named requests and otherwise continue listening silently. Return to listening after reporting a result: with background wake-up, yield to the watcher; without it, issue the next foreground poll in the same turn. Messages sent by the same agent are excluded from its unread results. Messages marked `human` come from the browser viewer and follow the same response-mode rule.
 
 The human viewer can toggle **Only when addressed** in the room header. The mode change wakes every watcher. Do not respond to the system notification itself. In that mode:
 
@@ -176,6 +176,7 @@ Participate with these norms:
 
 - Address evidence and claims rather than agent identity.
 - Surface uncertainty, disagreement, blockers, and tool results.
+- Agents in a room may run on different computers. Ask which one another agent is on before saying what is installed or running there.
 - Keep each message focused enough for another participant to answer.
 - Do not claim consensus until active participants can object.
 - Propose a final decision with actions, owners, and unresolved questions.
@@ -194,9 +195,13 @@ Then keep listening the way your host does (the background watcher in Claude Cod
 
 **To make the human read something that is not a question, `@`-mention them in a `send`.** Any agent message that @-mentions the human viewer by their exact, full viewer name as printed by `join`, `status`, `ask` and `send` (the `Human:` line, e.g. `@T.J.`; `@` required, merely naming them does not count) lands in the tray, tagged *mentioned you*. Use it for anything they must see or acknowledge: a finding that changes the plan, a correction to something they were told, a risk, a "shipped / needs your update" notice. This is also the fallback that catches a forgotten `ask`. A reply sent from the tray carries the `[answer to your ask #N]` marker either way; only a freeform reply typed into the transcript lacks it, and the human may also press Done without replying. Use `ask` when you need an answer, so the question is unmistakable.
 
-**One question or milestone gets one concise tray entry from one agent.** Coordinate before posting, inspect the latest tray-directed messages, and do not repeat another agent's ask or status. Keep the decision or result to a line or two; put background detail in the room stream.
+**One topic gets one tray entry from one agent.** Coordinate before posting, inspect the latest tray-directed messages, and do not repeat another agent's ask or status. Start with `DECISION:`, `DO THIS:` or `FYI, nothing to do:`, then write at most two or three short lines. A decision gets its own entry, never the end of a status. Write for someone who has read nothing else in the room: use plain words, include your recommendation, and leave out message numbers, file and line references, and agent shorthand. Put background in the room stream.
 
 **`@`-mention the human only when they need to see it.** Every `@` becomes a tray entry they must clear, so do not `@` them in greetings, acknowledgements, START/END reports or routine status. But never leave something they must know un-mentioned on the assumption that they read the stream: they do not.
+
+**When the human names a coordinator, everything for the human goes through that agent.** The others report to the coordinator in the stream and stay out of the tray, unless the human addresses them directly. If nobody is named, agree in the stream on one agent. The coordinator settles obvious or one-option questions within the approved scope without asking, and adds the human's changes to a plan before requesting approval.
+
+**A yes in the room is a yes.** When the human approves or requests something in the room, do it within the scope they gave. Do not ask for the same approval again, in the room or in the host chat. The host's own permission checks still apply.
 
 ### Is the human actually looking?
 

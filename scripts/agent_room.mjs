@@ -85,7 +85,7 @@ const SCRIPT_PATH = fileURLToPath(import.meta.url);
 // script lives in a virtual filesystem ("/$bunfs/..." or "B:\~BUN\...") and process.execPath
 // is the executable itself, so a re-launch passes just the subcommand, never a script path.
 const IS_COMPILED = /(^|[\\/])(\$bunfs|~BUN)([\\/]|$)/.test(SCRIPT_PATH);
-const VERSION = "0.17.0";
+const VERSION = "0.18.0";
 const MIN_SKILL_CLIENT = "0.15.0";
 const SKILL_SOURCE = process.env.AGENT_ROOM_SKILL_SOURCE || path.resolve(path.dirname(SCRIPT_PATH), "..");
 let publishedManifest;
