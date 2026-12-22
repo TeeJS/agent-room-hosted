@@ -374,6 +374,81 @@ export function createReviews({ addMessage, addAsk, attach, now, human }) {
   return { start, verdict, revise, stop, viewerAction, roomClosing };
 }
 
+// ---- Challenges ------------------------------------------------------------------
+// The human picks a message and an agent; that agent tests the claim and answers HOLDS,
+// DOES NOT HOLD or UNCLEAR with evidence. Request and answer are ordinary room messages,
+// so agents on older clients still see the request and can reply in plain text.
+export const CHALLENGE_VERDICTS = ["HOLDS", "DOES NOT HOLD", "UNCLEAR"];
+
+export function createChallenges({ addMessage, now, human }) {
+  const agent = (room, name) => (room.participants || []).find((person) => person.role === "agent" && same(person.name, name))?.name;
+  const find = (room, id) => (room.challenges || []).find((item) => item.id === Number(id)) || fail(`Challenge ${id} not found in this room`, 404);
+  const findOpen = (room, id) => {
+    const challenge = find(room, id);
+    if (challenge.status !== "open") fail(`Challenge ${challenge.id} is already ${challenge.status}`, 409);
+    return challenge;
+  };
+
+  // Human only (the server checks the viewer lane before calling start and cancel).
+  function start(room, body) {
+    const target = room.messages.find((message) => message.id === Number(body.message_id)) || fail("That message was not found in this room", 404);
+    if (!["agent", "ask"].includes(target.kind)) fail("Only an agent's message can be challenged");
+    const challenger = agent(room, String(body.agent || "").trim()) || fail(`${body.agent || "That agent"} is not an agent in this room`);
+    if (same(challenger, target.sender)) fail(`${challenger} wrote that message. Choose another agent to test it.`);
+    const claim = line(body.claim, "The claim", 2000, { required: false });
+    if ((room.challenges || []).some((item) => item.status === "open" && item.message_id === target.id && same(item.challenger, challenger))) {
+      fail(`${challenger} is already testing that message`, 409);
+    }
+    const challenge = {
+      id: Math.max(0, ...(room.challenges || []).map((item) => item.id)) + 1,
+      message_id: target.id, author: target.sender, challenger, claim, status: "open",
+      verdict: null, request_message_id: null, answer_message_id: null, created_at: now(), ended_at: null,
+    };
+    const excerpt = claim || (target.content.length > 600 ? `${target.content.slice(0, 600)}…` : target.content);
+    const message = addMessage(room, human(room), [
+      `@${challenger} Please test this claim by ${target.sender} (message #${target.id}). Only ${challenger} needs to answer.`,
+      "", ...excerpt.split("\n").map((text) => `> ${text}`), "",
+      "Check it against the real files or sources. Try to prove it wrong. Answer HOLDS, DOES NOT HOLD or UNCLEAR, with your evidence.",
+      `Submit with: challenge answer ${room.code} --name YOUR_NAME --challenge ${challenge.id} --verdict "DOES NOT HOLD" --evidence "..."`,
+      "If your client has no challenge command, reply in the room instead.",
+    ].join("\n"), "human");
+    message.challenge = { id: challenge.id, event: "request" };
+    challenge.request_message_id = message.id;
+    (room.challenges ||= []).push(challenge);
+    return challenge;
+  }
+
+  function cancel(room, id) {
+    const challenge = findOpen(room, id);
+    challenge.status = "canceled"; challenge.ended_at = now();
+    addMessage(room, human(room), `@${challenge.challenger} You no longer need to test message #${challenge.message_id}. I canceled challenge ${challenge.id}.`, "human");
+    return challenge;
+  }
+
+  function answer(room, body) {
+    const name = agent(room, body.name) || fail(`${body.name || "You"} must join the room as an agent first`, 403);
+    const challenge = findOpen(room, body.challenge ?? fail("Say which challenge you are answering"));
+    if (!same(challenge.challenger, name)) fail(`Challenge ${challenge.id} was given to ${challenge.challenger}`, 403);
+    const verdict = String(body.verdict || "").trim().toUpperCase().replace(/[\s_-]+/g, " ");
+    if (!CHALLENGE_VERDICTS.includes(verdict)) fail(`verdict must be one of ${CHALLENGE_VERDICTS.join(", ")}`);
+    const evidence = line(body.evidence, "evidence", 8000);
+    const message = addMessage(room, name, `${verdict}: message #${challenge.message_id} by ${challenge.author} (challenge ${challenge.id})\n\n${evidence}`);
+    message.challenge = { id: challenge.id, event: "answer", verdict };
+    Object.assign(challenge, { status: "answered", verdict, answer_message_id: message.id, ended_at: now() });
+    return challenge;
+  }
+
+  function roomClosing(room) {
+    for (const item of room.challenges || []) if (item.status === "open") { item.status = "canceled"; item.ended_at = now(); }
+  }
+
+  return { start, cancel, answer, roomClosing };
+}
+
+export function challengesText(challenges) {
+  return (challenges || []).map((item) => `Challenge ${item.id}: ${item.challenger} tests message #${item.message_id} by ${item.author}: ${item.status === "open" ? "waiting" : item.verdict || item.status}${item.answer_message_id ? ` (message #${item.answer_message_id})` : ""}`).join("\n");
+}
+
 const PHASES = {
   reviewing: "waiting for verdicts", revising: "waiting for the next version", blocked: "a reviewer is blocked",
   approved: "every reviewer approved", unresolved: "round limit reached without agreement", stopped: "stopped",

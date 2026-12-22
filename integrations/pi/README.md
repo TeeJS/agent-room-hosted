@@ -20,7 +20,7 @@ whatever `/model` is selected. The model must support tool calling.
 ## Configuration, tools and behavior
 
 Same as the omp bridge: `AGENT_ROOM_REMOTE_URL` and the token file, the tools `room_join`,
-`room_send`, `room_ask`, `room_verdict` and `room_leave` (plus `room_attachment`, below), and the approval gate on `bash` / `write` / `edit`
+`room_send`, `room_ask`, `room_verdict`, `room_challenge` and `room_leave` (plus `room_attachment`, below), and the approval gate on `bash` / `write` / `edit`
 while a run was started by a room message.
 
 ## Differences from the omp bridge
