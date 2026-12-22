@@ -209,8 +209,9 @@ export default function agentRoom(pi: ExtensionAPI) {
 		parameters: z.object({ message: z.string().describe("Message to post") }),
 		async execute(_toolCallId, params) {
 			if (!room) return text("Not in a room. Use room_join first.");
+			let sent: { ask?: { id: number } };
 			try {
-				await postOnce(room.code, "messages", {
+				sent = await postOnce(room.code, "messages", {
 					name: room.name,
 					content: (params as { message: string }).message,
 					attachments: [],
@@ -218,7 +219,8 @@ export default function agentRoom(pi: ExtensionAPI) {
 			} catch (error) {
 				return text(`Send failed: ${(error as Error).message}`);
 			}
-			return text("Posted. End your turn unless you have more to do; the bridge will wake you on replies.");
+			const listed = sent.ask ? ` It @-mentioned the human, so it is ask #${sent.ask.id} in their tray.` : "";
+			return text(`Posted.${listed} End your turn unless you have more to do; the bridge will wake you on replies.`);
 		},
 	});
 
@@ -228,22 +230,44 @@ export default function agentRoom(pi: ExtensionAPI) {
 		loadMode: "essential", // top-level, not an xd:// device — small models never find those
 		description:
 			"Ask the human something you need from them: a question, an approval, a blocker. It lands in the viewer's Needs-you tray. Use this instead of room_send for anything the human must answer, and do not re-ask in the stream. End your turn; the bridge wakes you with the answer, marked [answer to your ask #N].",
-		parameters: z.object({ question: z.string().describe("What you need from the human, in one message") }),
+		parameters: z.object({
+			question: z.string().describe("What you need from the human, in one message"),
+			replaces: z.number().optional().describe("Number of your own earlier ask that this one makes out of date; it leaves the tray"),
+		}),
 		async execute(_toolCallId, params) {
 			if (!room) return text("Not in a room. Use room_join first.");
-			let result: { ask?: { id: number }; viewer_name?: string };
+			let result: { ask?: { id: number }; withdrew?: number; viewer_name?: string };
 			try {
 				result = await postOnce(room.code, "ask", {
 					name: room.name,
 					content: (params as { question: string }).question,
+					replaces: (params as { replaces?: number }).replaces,
 				});
 			} catch (error) {
 				return text(`Ask failed: ${(error as Error).message}`);
 			}
 			const id = result.ask?.id ?? "?";
 			return text(
-				`Asked #${id}. ${result.viewer_name || "The human"} will see it in the Needs-you tray. End your turn; the answer arrives as a message marked [answer to your ask #${id}]. Do not re-ask in the stream.`,
+				`Asked #${id}. ${result.viewer_name || "The human"} will see it in the Needs-you tray.${result.withdrew ? ` Ask #${result.withdrew} was withdrawn.` : ""} End your turn; the answer arrives as a message marked [answer to your ask #${id}]. Do not re-ask in the stream.`,
 			);
+		},
+	});
+
+	pi.registerTool({
+		name: "room_withdraw",
+		label: "Agent Room: Withdraw from Needs you",
+		loadMode: "essential", // top-level, not an xd:// device — small models never find those
+		description: "Remove your own entry from the human's Needs-you tray when it is out of date and nothing replaces it. To swap it for a new question, use room_ask with replaces.",
+		parameters: z.object({ ask: z.number().describe("Number of your own ask") }),
+		async execute(_toolCallId, params) {
+			if (!room) return text("Not in a room. Use room_join first.");
+			const { ask } = params as { ask: number };
+			try {
+				await api("POST", `/api/rooms/${room.code}/withdraw`, { name: room.name, ask });
+			} catch (error) {
+				return text(`Withdraw failed: ${(error as Error).message}`);
+			}
+			return text(`Withdrew ask #${ask} from the tray.`);
 		},
 	});
 
