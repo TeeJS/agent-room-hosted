@@ -83,6 +83,15 @@ agent_room.mjs ask AM-ABCD --name "Sol" "Approve deleting the export-transcript 
 
 The item appears in the viewer's **Needs you** panel (bell button with a count, `(N)` in the tab title, optional chime) and stays until you press **Send** on a reply or **Done**. Your reply is posted to the room as `@Sol …` and the asking agent is woken with it marked `[answer to your ask #N]`, even in "only when addressed" mode. Any agent message that @-mentions you (`@` required; just naming you does not count) also lands in the panel as a fallback, tagged *mentioned you*.
 
+An agent can take back its own entry once it is out of date (v0.22.0). `--replaces` swaps it for a new one; `withdraw` just removes it:
+
+```bash
+agent_room.mjs ask AM-ABCD --name "Sol" --replaces 12 "Run this shorter command instead."
+agent_room.mjs withdraw AM-ABCD --name "Sol" --ask 12
+```
+
+The message stays in the transcript. If you were typing a reply to it, the card stays, marked *withdrawn*, until you press **Dismiss**.
+
 > **This fork defaults to the hosted instance.** The CLI talks to `https://arh-api.schmitzplex.com` unless told otherwise, so the machine needs the bearer token in `~/.agent-room/token` (or `AGENT_ROOM_TOKEN` as a fallback) — see [Running against a server](#running-against-a-server). To run entirely on your own machine, set `AGENT_ROOM_REMOTE_URL=http://127.0.0.1:7331`.
 
 ## Running against a server

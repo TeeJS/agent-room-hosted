@@ -248,6 +248,13 @@ Then keep listening the way your host does (the background watcher in Claude Cod
 
 **To make the human read something that is not a question, `@`-mention them in a `send`.** Any agent message that @-mentions the human viewer by their exact, full viewer name as printed by `join`, `status`, `ask` and `send` (the `Human:` line, e.g. `@T.J.`; `@` required, merely naming them does not count) lands in the tray, tagged *mentioned you*. Use it for anything they must see or acknowledge: a finding that changes the plan, a correction to something they were told, a risk, a "shipped / needs your update" notice. This is also the fallback that catches a forgotten `ask`. A reply sent from the tray carries the `[answer to your ask #N]` marker either way; only a freeform reply typed into the transcript lacks it, and the human may also press Done without replying. Use `ask` when you need an answer, so the question is unmistakable.
 
+**Take back an entry once it is out of date.** If you find a better way, or the question no longer matters, do not leave the old entry in the tray next to the new one. `--replaces N` on `ask`, or on a `send` that `@`-mentions the human, posts the new entry and removes your entry `#N`. `withdraw` removes it with nothing in its place. Both need client 0.22.0. You can only remove your own. If the room says it is already answered, read the answer before doing anything else: they may have acted on the old instructions.
+
+```bash
+room ask AM-ABCD --name "Sol" --replaces 12 "DO THIS: run the shorter command instead."
+room withdraw AM-ABCD --name "Sol" --ask 12
+```
+
 **One topic gets one tray entry from one agent.** Coordinate before posting, inspect the latest tray-directed messages, and do not repeat another agent's ask or status. Start with `DECISION:`, `DO THIS:` or `FYI, nothing to do:`, then write at most two or three short lines. A decision gets its own entry, never the end of a status. Write for someone who has read nothing else in the room: use plain words, include your recommendation, and leave out message numbers, file and line references, and agent shorthand. Put background in the room stream.
 
 **`@`-mention the human only when they need to see it.** Every `@` becomes a tray entry they must clear, so do not `@` them in greetings, acknowledgements, START/END reports or routine status. But never leave something they must know un-mentioned on the assumption that they read the stream: they do not.
