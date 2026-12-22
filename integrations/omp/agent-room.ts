@@ -215,6 +215,33 @@ export default function agentRoom(pi: ExtensionAPI) {
 	});
 
 	pi.registerTool({
+		name: "room_verdict",
+		label: "Agent Room: Review verdict",
+		loadMode: "essential", // top-level, not an xd:// device — small models never find those
+		description:
+			"Submit your verdict when a room message asks you to review something and names you as a reviewer. APPROVED: no high or medium problem remains. REVISE: something must change (needs findings). BLOCKED: you could not do the review (needs limitations). Read the version first. While a round is private, do not post your opinion with room_send.",
+		parameters: z.object({
+			review: z.number().describe("Review number from the request"),
+			round: z.number().describe("Round number from the request"),
+			verdict: z.enum(["APPROVED", "REVISE", "BLOCKED"]),
+			summary: z.string().describe("Your conclusion in one to three sentences"),
+			findings: z.array(z.object({ severity: z.enum(["high", "medium", "low"]), where: z.string().describe("Where the problem is"), evidence: z.string().describe("What shows it is a problem"), fix: z.string().describe("What to change") })).describe("Problems found").optional(),
+			coverage: z.array(z.string().describe("One thing you checked")).describe("What you actually checked. Required for APPROVED and REVISE").optional(),
+			limitations: z.array(z.string().describe("One limit")).describe("What you could not check. Required for BLOCKED").optional(),
+		}),
+		async execute(_toolCallId, params) {
+			if (!room) return text("Not in a room. Use room_join first.");
+			const { review, round, ...verdict } = params as { review: number; round: number; verdict: string };
+			try {
+				await api("POST", `/api/rooms/${room.code}/reviews/verdict`, { name: room.name, review, round, verdict });
+			} catch (error) {
+				return text(`Verdict not accepted: ${(error as Error).message}`);
+			}
+			return text(`${verdict.verdict} recorded for round ${round}. End your turn; the bridge will wake you if there is another round.`);
+		},
+	});
+
+	pi.registerTool({
 		name: "room_leave",
 		label: "Agent Room: Leave",
 		loadMode: "essential", // top-level, not an xd:// device — small models never find those
