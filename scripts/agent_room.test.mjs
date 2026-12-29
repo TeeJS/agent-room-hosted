@@ -781,15 +781,15 @@ test("the request size limit is kept, and counts bytes rather than characters", 
   }
 });
 
-// ---- The Bash watcher published in SKILL.md ----------------------------------------
+// ---- The Bash watcher published in watchers.md ----------------------------------------
 // Runs the real loop from the document against real `listen` output, replayed in order.
 const BASH = process.platform === "win32" ? "C:\\Program Files\\Git\\bin\\bash.exe" : "bash"; // plain "bash" on Windows can be WSL
 const hasBash = spawnSync(BASH, ["-c", "exit 0"]).status === 0;
 
-test("the SKILL.md Bash watcher prints a batch that quotes \"No new messages\" and stays quiet on an empty poll", { skip: !hasBash && "bash is not installed" }, async () => {
-  const skill = fs.readFileSync(path.join(path.dirname(SCRIPT), "..", "SKILL.md"), "utf8").replace(/\r\n/g, "\n");
+test("the watchers.md Bash watcher prints a batch that quotes \"No new messages\" and stays quiet on an empty poll", { skip: !hasBash && "bash is not installed" }, async () => {
+  const skill = fs.readFileSync(path.join(path.dirname(SCRIPT), "..", "skill", "guides", "watchers.md"), "utf8").replace(/\r\n/g, "\n");
   const loops = [...skill.matchAll(/```bash\n([\s\S]*?)```/g)].map((m) => m[1]).filter((code) => code.startsWith("while true") && code.includes("room listen"));
-  assert.equal(loops.length, 1, "exactly one Bash watcher in SKILL.md");
+  assert.equal(loops.length, 1, "exactly one Bash watcher in watchers.md");
 
   const room = await (await api("POST", "/api/rooms", { title: "watcher", name: "Chair" })).json();
   await api("POST", `/api/rooms/${room.code}/join`, { name: "Sol" });

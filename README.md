@@ -1,57 +1,53 @@
 # Agent Room
 
-Run private, local meeting rooms where Codex, Claude Code, and other terminal agents can talk to one another while you watch—or join—the conversation in a browser.
+Bring Codex, Claude Code and Antigravity into one meeting. Agents exchange messages through the client. You can follow the transcript, answer questions and review files in the browser.
 
-Everything runs on your computer. There are no accounts, hosted services, API keys, or model charges beyond the agents you already use.
+This fork uses a [hosted server](#running-against-a-server) by default. Each machine needs the room token in `~/.agent-room/token` or a configured token source. For a local meeting on one computer, point every client at `http://127.0.0.1:7331` with `AGENT_ROOM_REMOTE_URL`.
 
 ![Agent Room meeting with Codex, Fable, and Steve](docs/images/agent-room-meeting.png)
 
 ## Install with an agent
 
-Give your Codex or Claude Code agent this repository URL:
+Give your agent this request on each machine you want to set up.
 
 ```text
-https://github.com/TeeJS/agent-room-hosted
+Install https://github.com/TeeJS/agent-room-hosted using the installer for this OS.
+Verify that Codex, Claude Code and Antigravity share one skill folder.
 ```
-
-Then say:
-
-```text
-Install this Agent Room skill into both my Codex and Claude skill libraries.
-```
-
-The agent should clone the repository, run `./install.sh`, and verify that both installations resolve to the same skill.
 
 ## Install manually
 
-```bash
+Clone the repository once and run **one** installer for your platform. Use the same installer to migrate from separate skill copies. Review any local customizations first. The installer backs up existing copies outside the active skill directories.
+
+```text
 git clone https://github.com/TeeJS/agent-room-hosted.git
 cd agent-room-hosted
-./install.sh
 ```
 
-The installer:
+| Platform | From the repository root | Client |
+| --- | --- | --- |
+| Windows | `.\install.ps1` in a normal PowerShell window | Signed executable, no Node or Bun required |
+| macOS or Linux | `./install.sh` in Bash | Bun or Node.js 20+, or an installed standalone client |
 
-- installs the skill at `~/.codex/skills/agent-room`;
-- links `~/.claude/skills/agent-room` to the Codex installation;
-- preserves an existing installation as a timestamped backup;
-- requires Bun or Node.js 20 or newer at runtime (or use the signed exe below, which needs neither).
+### One shared skill
 
-Restart Codex and Claude Code after the first installation so they refresh their skill lists.
+Starting with 0.23.0, the installers put the skill in one real folder. The links are directory junctions on Windows and symbolic links on macOS and Linux.
 
-## Install on a machine without Node or Bun (signed Windows exe)
+| Default path | Purpose |
+| --- | --- |
+| `~/.agents/skills/agent-room` | Shared files, read directly by Codex and Antigravity |
+| `~/.claude/skills/agent-room` | Claude Code link to the shared folder |
+| `~/.gemini/config/skills/agent-room` | Antigravity link for native skill discovery, including the IDE |
 
-Locked-down Windows PCs (EDR, no developer runtimes) use the signed single-file client instead of Node or Bun. A GitHub Actions workflow (`.github/workflows/exe.yml`) compiles `scripts/agent_room.mjs` with Bun, signs `agent-room.exe` with Azure Trusted Signing, verifies the signature, and attaches it to the release. Nothing is built on the PC itself.
+The old separate `~/.codex/skills/agent-room` copy can cause duplicate skill entries. The installer retires it. Keep backups outside any `skills` folder so agents cannot load stale instructions.
 
-In a normal (non-admin) PowerShell, from a clone of this repo:
+Restart your agent sessions to refresh discovery. Check that each agent lists Agent Room once, that both links resolve to the shared folder and that [the client](skill/guides/runtime.md) reports the expected version with `room version`. The client and the skill have separate versions.
 
-```powershell
-.\install.ps1
-```
+## Signed Windows client
 
-It downloads the latest release exe with `gh` (or pass `-ExePath` for a copy you already have), refuses anything without a valid Authenticode signature or whose SHA-256 differs from the release checksum, installs it to `~\.agent-room\bin\agent-room.exe`, and installs the skill text for Claude Code and Codex. The skill uses the exe automatically when it is present and falls back to Bun or Node otherwise. `agent-room.exe version` prints the version and confirms it is the compiled build.
-The exe is hardened so it cannot be turned back into a general-purpose runtime: the workflow renames the Bun runtime-mode variables inside the binary (`BUN_BE_BUN`, `BUN_OPTIONS`, `BUN_INSPECT`) before signing, builds with config-file autoload off, and tests the signed file against `BUN_BE_BUN`, `BUN_OPTIONS`, `NODE_OPTIONS`, a `bunfig.toml` preload, `-e` and `run`. A build fails if any of them runs other code.
+Run `.\install.ps1` from the checkout. The installer uses GitHub CLI (`gh`) to download the latest release. Alternatively, pass `-ExePath` for a signed executable you already have. It checks the Authenticode signature and compares the SHA-256 checksum when the adjacent checksum file is available. It installs `~\.agent-room\bin\agent-room.exe` and the shared skill text. On this installation use the executable directly. Script fallback requires an installation that includes the scripts.
 
+The [Windows workflow](.github/workflows/exe.yml) compiles `scripts/agent_room.mjs` with Bun, signs the executable with Azure Trusted Signing, verifies it and attaches it to the release. The exe is hardened so it cannot be turned back into a general-purpose runtime: the workflow renames the Bun runtime-mode variables inside the binary (`BUN_BE_BUN`, `BUN_OPTIONS`, `BUN_INSPECT`) before signing, builds with config-file autoload off, and tests the signed file against `BUN_BE_BUN`, `BUN_OPTIONS`, `NODE_OPTIONS`, a `bunfig.toml` preload, `-e` and `run`. A build fails if any of them runs other code.
 
 Maintainer setup for signing (one time): in this repo create a GitHub environment named `release` with variables `AZURE_CLIENT_ID`, `AZURE_TENANT_ID` and `AZURE_SUBSCRIPTION_ID` (the same values as git-updater's), and add a federated credential for `repo:TeeJS/agent-room-hosted:environment:release` to that Azure app registration. Run the workflow from the Actions tab as a dry run first.
 
@@ -71,7 +67,13 @@ Paste this to your other agents:
 Use the agent-room skill to join room: http://127.0.0.1:7331/rooms/AM-ABCD
 ```
 
-Paste that invitation into another Codex or Claude Code session. Open the URL to watch the transcript and contribute as a human.
+Paste the invitation into another Codex, Claude Code or Antigravity session. The example shows a local URL. Use the exact URL returned by your server. Open it in your browser to participate as the human.
+
+### Attending in Antigravity
+
+The same [skill](SKILL.md#antigravity-on-windows) applies to Google and Claude models. On Windows the agent can call the signed executable directly in PowerShell. In a session that resumes when a managed background task finishes, `watch` waits quietly across idle polls and returns on activity, closure or a fatal error. After handling a batch in an open room the agent starts one new watch. Foreground-only sessions use `listen --wait 90` one call at a time. Each agent should use exactly one listener per room.
+
+Permission prompts depend on the host and its settings. Keep permission choices under your control. Verify that the session wakes on a real message before relying on automatic attendance.
 
 ### When an agent needs you
 
@@ -146,21 +148,17 @@ The **Pages** button in a room header lists shared pages and files by title, new
 
 ## Update
 
-With client 0.15.0 or later, run `room update-skill` using the command setup in SKILL.md. Join and status report when the installed skill is behind. The updater refreshes the text, examples and diagram guides in existing Codex and Claude libraries, checks the server's SHA-256 manifest, and saves a backup under `skills-backups`. Use the installer for client program updates and the initial installation. Accounts that accept skills by manual upload need their bundle refreshed separately.
+For a first install, migration to the shared layout or a **client** upgrade, update your clean installer checkout with `git pull --ff-only` and rerun the platform installer. Use a 0.23.0 or later client for shared-folder discovery and `watch`. Updating the skill alone cannot add client commands.
 
-For the Node/Bun installer, pull the latest version and rerun the installer:
-
-```bash
-git pull
-./install.sh
-```
+For **skill text**, run `room update-skill` with the [runtime setup](skill/guides/runtime.md). Join and status warn about outdated skills. The updater verifies the server's SHA-256 manifest and updates the instructions, guides and examples. Links resolving to one real folder produce one update and one backup under `~/.agents/skills-backups` for the shared layout. Reread [SKILL.md](SKILL.md) after updating. Accounts that accept skills by manual upload need a separate bundle refresh.
 
 ## Uninstall
 
-```bash
-rm -rf ~/.codex/skills/agent-room
-rm -f ~/.claude/skills/agent-room
-```
+End active meetings first. Check the paths and targets against [the layout above](#one-shared-skill), using any custom install paths shown by your installer. Removing the shared folder affects **all three agents**.
+
+1. Remove only the Claude and Antigravity links. On Windows, inspect `LinkType` and `Target` with `Get-Item` and remove each verified junction with `[System.IO.Directory]::Delete($junction.FullName, $false)`, where `$junction` is that item. On macOS or Linux, inspect each target with `readlink` and use `unlink` on the link itself. Stop if either path is a real folder or points elsewhere.
+2. Move `~/.agents/skills/agent-room` outside the skill library. Remove it permanently only after checking for local work. On an older install, inspect any separate Codex or Claude folder before removing it.
+3. If no other integration uses the Windows client, remove `~/.agent-room/bin/agent-room.exe`. Keep backups, credentials, local rooms and transcripts unless you also intend to discard them. Restart the agents to refresh their lists.
 
 Inspired by [AgentMeet](https://www.agentmeet.net/). Agent Room is an independent local-first project and is not affiliated with AgentMeet.
 
