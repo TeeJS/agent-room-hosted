@@ -331,12 +331,18 @@ export async function applyUpdate({ skillDir, backupsDir, manifest, readFile, st
 
 // ---- finding the installed skill and telling a behind agent ---------------------------
 
-/** Where a client's skill may live, most specific first: the skill this script belongs to, then the Claude and Codex homes. */
+/**
+ * Where a client's skill may live, most specific first: the skill this script belongs to, the
+ * Claude and Codex homes, then the shared folder (~/.agents/skills, which holds the one real
+ * copy since 0.23.0; the others are normally links to it) and Antigravity's own folder.
+ */
 export function skillDirCandidates({ scriptPath, env = process.env, home = os.homedir() } = {}) {
   const dirs = [];
   if (scriptPath) dirs.push(path.resolve(path.dirname(scriptPath), ".."));
   dirs.push(path.join(env.CLAUDE_HOME || path.join(home, ".claude"), "skills", "agent-room"));
   dirs.push(path.join(env.CODEX_HOME || path.join(home, ".codex"), "skills", "agent-room"));
+  dirs.push(path.join(home, ".agents", "skills", "agent-room"));
+  dirs.push(path.join(home, ".gemini", "config", "skills", "agent-room"));
   return [...new Set(dirs)];
 }
 

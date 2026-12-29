@@ -1,6 +1,7 @@
 // Tests for the "done means" checklist on reviews: marks, added items, the author's
 // removals, the human's controls, and reviews that started before checklists.
 //   POST /api/rooms/CODE/viewer/reviews/ID/{item-add,item-edit,item-remove,item-restore}   human only
+import "./test_home.mjs";
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, execFile } from "node:child_process";

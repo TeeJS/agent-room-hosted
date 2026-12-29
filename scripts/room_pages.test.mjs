@@ -5,6 +5,7 @@
 //        status: shared | open | answered | delivered | dismissed
 //   POST /api/rooms/CODE/pin-plan   { name, page_id, message_id }      CLI: pin-plan CODE --name N --page ID --message-id N
 //   A new HTML upload must carry a <title>.
+import "./test_home.mjs";
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, execFile } from "node:child_process";

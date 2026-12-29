@@ -8,6 +8,7 @@
 //
 // Run: node --test scripts/agent_room.test.mjs
 
+import "./test_home.mjs";
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync, execFile } from "node:child_process";

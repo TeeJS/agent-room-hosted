@@ -1,6 +1,7 @@
 // Tests for the report format and viewer page (scripts/room_report.mjs).
 // Run: node --test scripts/room_report.test.mjs
 
+import "./test_home.mjs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {

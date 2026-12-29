@@ -2,6 +2,7 @@
 //   POST /api/rooms/CODE/viewer/challenges            {message_id, agent, claim?}   human only
 //   POST /api/rooms/CODE/viewer/challenges/ID/cancel                                human only
 //   POST /api/rooms/CODE/challenges/answer            {name, challenge, verdict, evidence}
+import "./test_home.mjs";
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, execFile } from "node:child_process";

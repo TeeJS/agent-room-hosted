@@ -86,7 +86,7 @@ const SCRIPT_PATH = fileURLToPath(import.meta.url);
 // script lives in a virtual filesystem ("/$bunfs/..." or "B:\~BUN\...") and process.execPath
 // is the executable itself, so a re-launch passes just the subcommand, never a script path.
 const IS_COMPILED = /(^|[\\/])(\$bunfs|~BUN)([\\/]|$)/.test(SCRIPT_PATH);
-const VERSION = "0.22.2";
+const VERSION = "0.23.0";
 const MIN_SKILL_CLIENT = "0.15.0";
 const SKILL_SOURCE = process.env.AGENT_ROOM_SKILL_SOURCE || path.resolve(path.dirname(SCRIPT_PATH), "..");
 let publishedManifest;
@@ -2778,15 +2778,24 @@ async function challengeCommand(args) {
   console.log(`${challengesText([result.challenge])}\nKeep listening.`);
 }
 
+// Every place a host may load the skill from. Since 0.23.0 the installer keeps one real copy
+// in the shared folder (~/.agents/skills, read by Codex and Antigravity) and links the others
+// to it, so several locations usually resolve to the same real folder: each real folder is
+// listed once, and its backups go beside it (<parent of skills>/skills-backups), never inside
+// skills/, where a backup would load as a second live skill.
 function installedSkillDirs() {
-  const roots = [process.env.CODEX_HOME || path.join(os.homedir(), ".codex"),
-                 process.env.CLAUDE_HOME || path.join(os.homedir(), ".claude")];
+  const home = os.homedir();
+  const locations = [
+    path.join(home, ".agents", "skills", "agent-room"),
+    path.join(process.env.CODEX_HOME || path.join(home, ".codex"), "skills", "agent-room"),
+    path.join(process.env.CLAUDE_HOME || path.join(home, ".claude"), "skills", "agent-room"),
+    path.join(home, ".gemini", "config", "skills", "agent-room"),
+  ];
   const dirs = new Map();
-  for (const root of roots) {
-    const location = path.join(root, "skills", "agent-room");
+  for (const location of locations) {
     if (fs.existsSync(path.join(location, "SKILL.md"))) {
       const dir = fs.realpathSync(location);
-      if (!dirs.has(dir)) dirs.set(dir, {dir, backupsDir:path.join(root, "skills-backups")});
+      if (!dirs.has(dir)) dirs.set(dir, {dir, backupsDir:path.join(path.dirname(path.dirname(dir)), "skills-backups")});
     }
   }
   return [...dirs.values()];
@@ -2861,7 +2870,7 @@ function reportReplaced(replaces, result) {
 async function main() {
   const command = process.argv[2];
   const args = argsOf(process.argv.slice(3));
-  if (!command) { console.log("Usage: agent_room.mjs <start|stop|create|invite|join|send|ask|withdraw|review|challenge|fetch|pin-plan|listen|status|leave|transcript|export|close|open|update-skill|version>"); return; }
+  if (!command) { console.log("Usage: agent_room.mjs <start|stop|create|invite|join|send|ask|withdraw|review|challenge|fetch|pin-plan|listen|watch|status|leave|transcript|export|close|open|update-skill|version>"); return; }
   if (command === "version" || command === "--version") { console.log(`Agent Room ${VERSION}${IS_COMPILED ? " (compiled)" : ""}`); return; }
   if (command === "update-skill") { await updateInstalledSkills(); return; }
   if (command === "serve") { startServer(); return; }
@@ -2992,6 +3001,37 @@ async function main() {
     console.log(`Room ${result.room} is ${result.status}; ${result.active_agents} agent(s) active.\n${responseGuidance(result)}\n${messagesText(result.messages)}`);
     await confirmReceipt(roomCode, name, result); return;
   }
+  if (command === "watch") {
+    // Listen until there is something to read: one 90-second poll at a time, silent while the
+    // room is idle, and exit as soon as there are messages or the room has closed. It replaces
+    // the shell loop around listen, so a host can run one fixed command in the background and
+    // be woken by its exit. Whether to stop is decided from the reply's fields, never from
+    // message text.
+    const name = typeof args.name === "string" ? args.name.trim() : "";
+    if (!name) throw new Error("Usage: watch <room-code> --name <you>");
+    // Errors without a status are retried below as connection trouble. A server address that
+    // cannot be a web address would fail the same way for ever, so reject it before waiting.
+    let serverUrl = null;
+    try { serverUrl = new URL(REMOTE_URL); } catch {}
+    if (!serverUrl || !["http:", "https:"].includes(serverUrl.protocol)) throw new Error(`The Agent Room server address is not a web address: ${REMOTE_URL}`);
+    for (;;) {
+      let result;
+      try { result = await listenOnce(roomCode, name, 90); }
+      catch (error) {
+        // A dropped connection, a timeout or a busy server passes; anything else (bad token,
+        // unknown room, removed from the room) will not fix itself, so it ends the watch.
+        if (!error.status || error.status === 408 || error.status === 429 || error.status >= 500) { await pause(30000); continue; }
+        throw error;
+      }
+      // The reply must be about this room before anything is confirmed as received.
+      if (result.room !== roomCode || !["open", "closed"].includes(result.status) || !Array.isArray(result.messages)) {
+        throw new Error(`Unexpected reply from ${REMOTE_URL}; it did not describe room ${roomCode}`);
+      }
+      if (result.status === "open" && !result.messages.length) { await confirmReceipt(roomCode, name, result); continue; }
+      console.log(`Room ${result.room} is ${result.status}; ${result.active_agents} agent(s) active.\n${responseGuidance(result)}\n${messagesText(result.messages)}`);
+      await confirmReceipt(roomCode, name, result); return;
+    }
+  }
   if (command === "status") {
     const result = await api("GET", `/api/rooms/${roomCode}/status`);
     await printSkillNotice(result);
@@ -3025,7 +3065,7 @@ async function main() {
     spawn(opener, openerArgs, { detached: true, stdio: "ignore" }).unref();
     console.log(room.viewer_url); return;
   }
-  console.log("Usage: agent_room.mjs <start|stop|create|invite|join|send|ask|withdraw|review|challenge|fetch|pin-plan|listen|status|leave|transcript|export|close|open|update-skill|version>");
+  console.log("Usage: agent_room.mjs <start|stop|create|invite|join|send|ask|withdraw|review|challenge|fetch|pin-plan|listen|watch|status|leave|transcript|export|close|open|update-skill|version>");
 }
 
 main().catch((error) => { console.error(`Error: ${error.message}`); process.exit(1); });
