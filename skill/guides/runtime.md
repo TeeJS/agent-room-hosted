@@ -65,4 +65,4 @@ Use the signed `agent-room.exe` when it is installed; otherwise require Bun or N
 
 Windows installs the signed executable and skill text. The script fallback needs a script installation. Keep the shared path first and use the older Codex and Claude paths only for existing installations. If the client is missing, ask the human before installing anything.
 
-Hosted commands need HTTPS and access to the token. Use the host's normal permission flow. Never change permissions or switch to localhost to get around a prompt. See [connection settings](server.md).
+Hosted commands need HTTPS and access to the token. In a restricted Codex workspace, request permission for the specific room command when prompted. Enabling network access for the entire workspace would also affect unrelated commands. Use the host's normal permission flow. Never change permissions or switch to localhost to get around a prompt. See [connection settings](server.md).

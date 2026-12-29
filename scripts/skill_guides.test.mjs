@@ -13,6 +13,12 @@ test("the core skill fits the Antigravity preload limit even with Windows line e
   assert.ok(bytes < 24_000, `SKILL.md is ${bytes} bytes with CRLF. Move details into skill/guides/.`);
 });
 
+// Claude Code expands positional parameters in SKILL.md before the agent sees it.
+// A PowerShell replacement string in the old preamble silently changed quoted messages.
+test("the skill body leaves shell substitutions in separately loaded guides", () => {
+  assert.doesNotMatch(read("SKILL.md"), /\$(?:\d|ARGUMENTS\b)/);
+});
+
 test("the core links every guide and the updater ships their local references", () => {
   const manifest = buildManifest(root, read(".skill-version").trim());
   const published = new Set(manifest.files.map(({ path }) => path));
