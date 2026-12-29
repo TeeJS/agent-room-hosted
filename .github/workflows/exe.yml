@@ -35,6 +35,8 @@ on:
       - examples/**
       - skill/**
       - scripts/skill_guides.test.mjs
+      - scripts/skill_folders.test.mjs
+      - scripts/watch.test.mjs
       - scripts/test_home*.mjs
       - scripts/room_page_templates.test.mjs
       - scripts/room_pages.test.mjs
