@@ -1,5 +1,6 @@
 // Confirmed receipt, posting once, and the "Received by" data. Replies are lost on purpose:
 // a small proxy passes a request to the server, waits for the answer, then hangs up on the client.
+import "./test_home.mjs";
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, execFile } from "node:child_process";

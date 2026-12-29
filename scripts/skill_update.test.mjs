@@ -1,4 +1,5 @@
 // Tests for scripts/skill_update.mjs (the skill-update logic). No network, no server.
+import "./test_home.mjs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";

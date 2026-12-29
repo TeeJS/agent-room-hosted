@@ -1,6 +1,7 @@
 // A listener whose connection drops must not have messages marked read on its behalf.
 // Set AGENT_ROOM_TEST_PROXY=http://host:port to run the same checks through a reverse proxy
 // that forwards to this test's server on port 7383.
+import "./test_home.mjs";
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";

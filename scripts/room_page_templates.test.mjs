@@ -6,6 +6,7 @@
 //      the decision form follows the contract, the kit's files and credit are present).
 //   2. Validate both examples with the production HTML page parser.
 
+import "./test_home.mjs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";

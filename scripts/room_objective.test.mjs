@@ -5,6 +5,7 @@
 //     an identical save changes nothing and posts no event. Human lane only.
 //   Saving posts one system line with the new text and wakes watchers.
 //   Viewer elements: #serverInfo, #objectiveEdit, #objectiveText, #objectiveSave.
+import "./test_home.mjs";
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, execFile } from "node:child_process";

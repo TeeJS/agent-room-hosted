@@ -4,6 +4,7 @@
 //   POST /api/rooms/CODE/reviews/{verdict,revise,stop}
 //   GET  /api/rooms/CODE/reviews                 full detail (never a held verdict)
 //   POST /api/rooms/CODE/viewer/reviews/ID/{drop,extend,stop}   human only
+import "./test_home.mjs";
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, execFile } from "node:child_process";
