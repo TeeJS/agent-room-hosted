@@ -54,9 +54,8 @@ if [ "$HAVE_EXE" = 0 ] && command -v node >/dev/null 2>&1; then
   fi
 fi
 
-# The folder a path really is, with every link resolved. Empty when it is not a folder.
-real_of() { if [ -d "$1" ]; then (cd "$1" && pwd -P); fi; }
-same_folder() { local a b; a="$(real_of "$1")"; b="$(real_of "$2")"; [ -n "$a" ] && [ "$a" = "$b" ]; }
+# True when both paths are the same folder on disk, however they are spelled or linked.
+same_folder() { [ -d "$1" ] && [ -d "$2" ] && [ "$1" -ef "$2" ]; }
 
 # A name that does not exist yet, so two runs in the same second never collide.
 free_path() {
