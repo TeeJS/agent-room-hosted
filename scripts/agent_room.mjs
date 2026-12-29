@@ -3009,6 +3009,11 @@ async function main() {
     // message text.
     const name = typeof args.name === "string" ? args.name.trim() : "";
     if (!name) throw new Error("Usage: watch <room-code> --name <you>");
+    // Errors without a status are retried below as connection trouble. A server address that
+    // cannot be a web address would fail the same way for ever, so reject it before waiting.
+    let serverUrl = null;
+    try { serverUrl = new URL(REMOTE_URL); } catch {}
+    if (!serverUrl || !["http:", "https:"].includes(serverUrl.protocol)) throw new Error(`The Agent Room server address is not a web address: ${REMOTE_URL}`);
     for (;;) {
       let result;
       try { result = await listenOnce(roomCode, name, 90); }
@@ -3018,8 +3023,9 @@ async function main() {
         if (!error.status || error.status === 408 || error.status === 429 || error.status >= 500) { await pause(30000); continue; }
         throw error;
       }
-      if (typeof result.room !== "string" || !["open", "closed"].includes(result.status) || !Array.isArray(result.messages)) {
-        throw new Error(`Unexpected reply from ${REMOTE_URL}; it did not describe a room`);
+      // The reply must be about this room before anything is confirmed as received.
+      if (result.room !== roomCode || !["open", "closed"].includes(result.status) || !Array.isArray(result.messages)) {
+        throw new Error(`Unexpected reply from ${REMOTE_URL}; it did not describe room ${roomCode}`);
       }
       if (result.status === "open" && !result.messages.length) { await confirmReceipt(roomCode, name, result); continue; }
       console.log(`Room ${result.room} is ${result.status}; ${result.active_agents} agent(s) active.\n${responseGuidance(result)}\n${messagesText(result.messages)}`);
