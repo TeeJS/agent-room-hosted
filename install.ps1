@@ -7,14 +7,20 @@
 # The exe must carry a valid Authenticode signature, and the release's .sha256 file must
 # match when one is available; otherwise nothing is installed. Run it in a normal
 # (non-admin) PowerShell. Re-run it after pulling to refresh the skill text.
+#
+# The skill text is installed ONCE, in ~\.agents\skills\agent-room (read by Codex and
+# Antigravity). Claude Code and Antigravity's own folder get a folder link to that copy.
+# Separate copies left by older installers are backed up and replaced.
 [CmdletBinding()]
 param(
   [string]$ExePath,
-  [string]$Repo = 'TeeJS/agent-room-hosted'
+  [string]$Repo = 'TeeJS/agent-room-hosted',
+  # For tests only: install under this folder instead of the real user profile.
+  [string]$HomeDir
 )
 $ErrorActionPreference = 'Stop'
 $source = Split-Path -Parent $MyInvocation.MyCommand.Path
-$home_ = [Environment]::GetFolderPath('UserProfile')
+$home_ = if ($HomeDir) { (Resolve-Path -LiteralPath $HomeDir).Path } else { [Environment]::GetFolderPath('UserProfile') }
 $binDir = Join-Path $home_ '.agent-room\bin'
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 
@@ -67,21 +73,61 @@ Copy-Item $ExePath $dest
 Write-Host "Installed $dest"
 & $dest version
 
-# 4. Install the skill text for Claude Code and Codex (backups live OUTSIDE skills/:
-#    anything under skills/ with a SKILL.md is a live skill).
-foreach ($root in @((Join-Path $home_ '.claude'), (Join-Path $home_ '.codex'))) {
-  $skillDir = Join-Path $root 'skills\agent-room'
-  if (Test-Path $skillDir) {
-    $bk = Join-Path $root 'skills-backups'
-    New-Item -ItemType Directory -Force $bk | Out-Null
-    Move-Item $skillDir (Join-Path $bk "agent-room.backup-$stamp")
+# 4. Install ONE real copy of the skill text in the shared folder, ~\.agents\skills, which
+#    Codex and Antigravity read directly. Claude Code and Antigravity's own folder get a
+#    folder link (a junction, no admin rights needed) to that copy, so nothing can drift and
+#    no host lists the skill twice. Backups live OUTSIDE skills\: anything under skills\ with
+#    a SKILL.md is a live skill.
+
+# Take whatever sits at $Path out of the way without ever following a link: a link is
+# removed by itself (its target is left alone); a real folder is moved to $BackupDir.
+function Clear-SkillLocation {
+  param([string]$Path, [string]$BackupDir)
+  $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+  if (-not $item) { return }
+  if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+    [IO.Directory]::Delete($Path, $false)
+    return
   }
-  New-Item -ItemType Directory -Force (Join-Path $skillDir 'agents') | Out-Null
-  Copy-Item (Join-Path $source '.skill-version') (Join-Path $skillDir '.skill-version')
-  Copy-Item (Join-Path $source 'SKILL.md') (Join-Path $skillDir 'SKILL.md')
-  Copy-Item (Join-Path $source 'agents\openai.yaml') (Join-Path $skillDir 'agents\openai.yaml')
-  Copy-Item (Join-Path $source 'skill') (Join-Path $skillDir 'skill') -Recurse
-  Copy-Item (Join-Path $source 'examples') (Join-Path $skillDir 'examples') -Recurse
-  Write-Host "Installed skill to $skillDir"
+  New-Item -ItemType Directory -Force $BackupDir | Out-Null
+  $backup = Join-Path $BackupDir "agent-room.backup-$stamp"
+  Move-Item -LiteralPath $Path -Destination $backup
+  Write-Host "Backed up $Path to $backup"
+}
+
+$sharedRoot = Join-Path $home_ '.agents'
+$skillDir = Join-Path $sharedRoot 'skills\agent-room'
+Clear-SkillLocation $skillDir (Join-Path $sharedRoot 'skills-backups')
+New-Item -ItemType Directory -Force (Join-Path $skillDir 'agents') | Out-Null
+Copy-Item (Join-Path $source '.skill-version') (Join-Path $skillDir '.skill-version')
+Copy-Item (Join-Path $source 'SKILL.md') (Join-Path $skillDir 'SKILL.md')
+Copy-Item (Join-Path $source 'agents\openai.yaml') (Join-Path $skillDir 'agents\openai.yaml')
+Copy-Item (Join-Path $source 'skill') (Join-Path $skillDir 'skill') -Recurse
+Copy-Item (Join-Path $source 'examples') (Join-Path $skillDir 'examples') -Recurse
+Write-Host "Installed skill to $skillDir"
+
+# Codex reads the shared folder, so a separate copy in its own folder would show the skill
+# twice. Back that copy up and leave nothing in its place.
+$codexRoot = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $home_ '.codex' }
+$codexSkill = Join-Path $codexRoot 'skills\agent-room'
+if (Test-Path -LiteralPath $codexSkill) {
+  Clear-SkillLocation $codexSkill (Join-Path $codexRoot 'skills-backups')
+  Write-Host "Removed the separate Codex copy; Codex reads $skillDir"
+}
+
+# Hosts that do not read the shared folder get a link, but only where the host is installed.
+$claudeRoot = if ($env:CLAUDE_HOME) { $env:CLAUDE_HOME } else { Join-Path $home_ '.claude' }
+$linkHosts = @(
+  @{ Name = 'Claude Code'; Root = $claudeRoot; Skills = (Join-Path $claudeRoot 'skills'); Backups = (Join-Path $claudeRoot 'skills-backups') },
+  @{ Name = 'Antigravity'; Root = (Join-Path $home_ '.gemini'); Skills = (Join-Path $home_ '.gemini\config\skills'); Backups = (Join-Path $home_ '.gemini\config\skills-backups') }
+)
+foreach ($h in $linkHosts) {
+  if (-not (Test-Path -LiteralPath $h.Root)) { Write-Host "$($h.Name) not found on this PC; no link made."; continue }
+  New-Item -ItemType Directory -Force $h.Skills | Out-Null
+  $link = Join-Path $h.Skills 'agent-room'
+  Clear-SkillLocation $link $h.Backups
+  New-Item -ItemType Junction -Path $link -Target $skillDir | Out-Null
+  if (-not (Test-Path -LiteralPath (Join-Path $link 'SKILL.md'))) { throw "The link for $($h.Name) at $link does not reach the skill." }
+  Write-Host "Linked $($h.Name): $link -> $skillDir"
 }
 Write-Host 'Done. The room token stays in ~\.agent-room\token (untouched).'
