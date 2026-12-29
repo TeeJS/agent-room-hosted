@@ -68,6 +68,7 @@ if ([version]$Matches[1] -lt [version]'0.23.0') {
 # Everything below changes the PC. Each change is recorded, and if a later one fails they are
 # all put back in reverse order, so a failed run leaves the previous exe, skill and links.
 $undo = New-Object System.Collections.ArrayList
+$oldLinks = New-Object System.Collections.ArrayList
 
 function Get-FreePath {
   # A name that does not exist yet, so two runs in the same second never collide.
@@ -112,9 +113,14 @@ function Clear-SkillLocation {
   # a backup folder.
   param([string]$Path, [string]$BackupDir)
   if (Test-IsLink $Path) {
-    $target = @((Get-Item -LiteralPath $Path -Force).Target)[0]
-    Remove-Link $Path
-    if ($target) { [void]$undo.Add(@{ Op = 'link'; Path = $Path; Target = $target }) }
+    # Set the old link aside whole (a rename, which never follows it), so undo puts back the
+    # same kind of link with the same target. It is deleted once the install has succeeded.
+    New-Item -ItemType Directory -Force $BackupDir | Out-Null
+    $aside = Get-FreePath $BackupDir "agent-room.oldlink-$stamp"
+    $item = Get-Item -LiteralPath $Path -Force
+    if ($item.Attributes -band [IO.FileAttributes]::Directory) { [IO.Directory]::Move($Path, $aside) } else { [IO.File]::Move($Path, $aside) }
+    [void]$undo.Add(@{ Op = 'movelink'; From = $aside; To = $Path })
+    [void]$oldLinks.Add($aside)
     return
   }
   if (-not (Test-Path -LiteralPath $Path)) { return }
@@ -130,7 +136,10 @@ function Undo-Install {
     try {
       switch ($step.Op) {
         'move'   { Move-Item -LiteralPath $step.From -Destination $step.To }
-        'link'   { New-Item -ItemType Junction -Path $step.Path -Target $step.Target | Out-Null }
+        'movelink' {
+          $item = Get-Item -LiteralPath $step.From -Force
+          if ($item.Attributes -band [IO.FileAttributes]::Directory) { [IO.Directory]::Move($step.From, $step.To) } else { [IO.File]::Move($step.From, $step.To) }
+        }
         'unlink' { if (Test-IsLink $step.Path) { Remove-Link $step.Path } }
         'file'   { if (Test-Path -LiteralPath $step.Path) { [IO.File]::Delete($step.Path) } }
       }
@@ -229,5 +238,9 @@ try {
   Undo-Install
   if (Test-Path -LiteralPath $staged) { Remove-Item -LiteralPath $staged -Recurse -Force }
   throw
+}
+# The install succeeded, so the old links that were set aside are no longer needed.
+foreach ($aside in $oldLinks) {
+  try { if (Test-IsLink $aside) { Remove-Link $aside } } catch { Write-Warning "Could not remove the old link kept at ${aside}: $($_.Exception.Message)" }
 }
 Write-Host 'Done. The room token stays in ~\.agent-room\token (untouched).'

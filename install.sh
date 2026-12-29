@@ -67,6 +67,7 @@ free_path() {
 
 # Every change is recorded as the command that reverses it.
 UNDO=()
+OLD_LINKS=()
 STAGED=""
 rollback() {
   local i
@@ -86,11 +87,14 @@ move_tracked() {
 # Take whatever sits at $1 out of the way without ever following a link: a symlink is
 # removed by itself (its target is left alone); a real folder is moved to $2.
 clear_location() {
-  local target="$1" backups="$2" old backup
+  local target="$1" backups="$2" aside backup
   if [ -L "$target" ]; then
-    old="$(readlink "$target")"
-    rm "$target" || fail "Could not remove the link at $target."
-    UNDO+=("$(printf 'ln -s %q %q' "$old" "$target")")
+    # Set the old link aside whole (a rename, which never follows it), so undo puts back the
+    # same link. It is deleted once the install has succeeded.
+    mkdir -p "$backups" || fail "Could not create $backups."
+    aside="$(free_path "$backups/agent-room.oldlink-$STAMP")"
+    move_tracked "$target" "$aside"
+    OLD_LINKS+=("$aside")
   elif [ -e "$target" ]; then
     mkdir -p "$backups" || fail "Could not create $backups."
     backup="$(free_path "$backups/agent-room.backup-$STAMP")"
@@ -162,6 +166,11 @@ link_host() {
 link_host "Claude Code" "$CLAUDE_ROOT" "$CLAUDE_SKILL" "$CLAUDE_ROOT/skills-backups"
 link_host "Antigravity" "$GEMINI_ROOT" "$GEMINI_SKILL" "$GEMINI_ROOT/config/skills-backups"
 [ -f "$SHARED_SKILL/SKILL.md" ] || fail "The skill is missing from $SHARED_SKILL after the install."
+
+# The install succeeded, so the old links that were set aside are no longer needed.
+for ((i = 0; i < ${#OLD_LINKS[@]}; i++)); do
+  if [ -L "${OLD_LINKS[$i]}" ]; then rm "${OLD_LINKS[$i]}" || echo "Could not remove the old link kept at ${OLD_LINKS[$i]}" >&2; fi
+done
 
 echo
 echo "Agent Room installed at $SHARED_SKILL"
