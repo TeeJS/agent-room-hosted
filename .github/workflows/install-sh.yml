@@ -1,0 +1,29 @@
+name: Mac and Linux installer
+
+# Runs install.sh for real on macOS and Linux, in temporary home folders. The Windows
+# workflow cannot do this: it has no macOS, whose Bash (3.2) is much older than the others.
+
+on:
+  pull_request:
+    paths:
+      - install.sh
+      - scripts/install_sh.test.mjs
+      - scripts/test_home.mjs
+      - .github/workflows/install-sh.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install in temporary homes
+        run: node --test scripts/install_sh.test.mjs
