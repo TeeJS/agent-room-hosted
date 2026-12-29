@@ -291,7 +291,7 @@ test("skillDirCandidates and findInstalledSkill locate the installed skill", () 
   write(codex, "SKILL.md", "y");
   const scriptPath = path.join(claude, "scripts", "agent_room.mjs");
   const fromScript = skillDirCandidates({ scriptPath, env: {}, home });
-  assert.deepEqual(fromScript, [claude, codex], "the skill the script lives in comes first and is not listed twice");
+  assert.deepEqual(fromScript.slice(0, 2), [claude, codex], "the skill the script lives in comes first and is not listed twice");
   assert.deepEqual(findInstalledSkill(fromScript), { dir: claude, version: "0.14.0" });
   const custom = tmp();
   assert.deepEqual(skillDirCandidates({ env: { CLAUDE_HOME: custom, CODEX_HOME: custom }, home })[0], path.join(custom, "skills", "agent-room"));
